@@ -16,10 +16,14 @@ data class DualExportOutcome(
 
 class JsonReportExporter(
     private val runner: CommandRunner,
-    private val moshi: Moshi = Moshi.Builder()
-        .addLast(KotlinJsonAdapterFactory())
-        .build(),
+    private val customMoshi: Moshi? = null,
 ) {
+    private val moshi: Moshi by lazy {
+        customMoshi ?: Moshi.Builder()
+            .addLast(KotlinJsonAdapterFactory())
+            .build()
+    }
+
     fun serializeSystemAnalysis(analysis: FodSystemAnalysis): String {
         val adapter = moshi.adapter(FodSystemAnalysis::class.java)
             .indent("  ")

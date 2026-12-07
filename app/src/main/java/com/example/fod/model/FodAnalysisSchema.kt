@@ -17,9 +17,11 @@ data class FodSystemAnalysis(
     @Json(name = "display_hbm_power_aod") val displayHbmPowerAod: DisplayHbmPowerAndAodInventory,
     @Json(name = "dynamic_enrollment_trace") val dynamicEnrollmentTrace: DynamicEnrollmentTrace,
     @Json(name = "collector_execution_log") val collectorExecutionLog: List<CollectorExecutionEntry>,
+    @Json(name = "proprietary_extension_audit") val proprietaryExtensionAudit: ProprietaryExtensionAudit? = null,
+    @Json(name = "tee_detailed_audit") val teeDetailedAudit: TeeDetailedAudit? = null,
 ) {
     companion object {
-        const val SCHEMA_VERSION = "1.0.0"
+        const val SCHEMA_VERSION = "1.1.0"
     }
 }
 
@@ -151,6 +153,7 @@ data class BinaryStringAudit(
     @Json(name = "sysfs_and_dev_paths") val sysfsAndDevPaths: List<String>,
     @Json(name = "property_keys") val propertyKeys: List<String>,
     @Json(name = "fod_hbm_symbols") val fodHbmSymbols: List<String>,
+    @Json(name = "elf_dynsym_fod_symbols") val elfDynsymFodSymbols: List<String> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -176,6 +179,7 @@ data class ElfBinaryAudit(
     @Json(name = "missing_dependencies") val missingDependencies: List<String>,
     @Json(name = "cross_partition_warnings") val crossPartitionWarnings: List<String>,
     @Json(name = "parse_error") val parseError: String?,
+    @Json(name = "fod_dynamic_symbols") val fodDynamicSymbols: List<String> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -218,6 +222,26 @@ data class SelinuxAndPermissionsInventory(
     @Json(name = "sysfs_and_dev_labels") val sysfsAndDevLabels: List<FileMetadataEntry>,
     @Json(name = "privapp_permissions_matched") val privappPermissionsMatched: List<String>,
     @Json(name = "hardware_permissions_xml") val hardwarePermissionsXml: List<String>,
+    @Json(name = "avc_denials_all_count") val avcDenialsAllCount: Int = 0,
+    @Json(name = "avc_denials_all_sample") val avcDenialsAllSample: List<String> = emptyList(),
+    @Json(name = "parsed_avc_denials") val parsedAvcDenials: List<ParsedAvcDenial> = emptyList(),
+    @Json(name = "context_mappings_matched") val contextMappingsMatched: List<String> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class ParsedAvcDenial(
+    @Json(name = "raw_line") val rawLine: String,
+    @Json(name = "source_buffer") val sourceBuffer: String,
+    @Json(name = "comm") val comm: String?,
+    @Json(name = "pid") val pid: String?,
+    @Json(name = "scontext") val scontext: String,
+    @Json(name = "tcontext") val tcontext: String,
+    @Json(name = "tclass") val tclass: String,
+    @Json(name = "permissions") val permissions: List<String>,
+    @Json(name = "target_name") val targetName: String?,
+    @Json(name = "dev") val dev: String?,
+    @Json(name = "permissive") val permissive: Boolean,
+    @Json(name = "is_fod_tee_display_critical") val isFodTeeDisplayCritical: Boolean,
 )
 
 @JsonClass(generateAdapter = true)
@@ -232,6 +256,7 @@ data class DisplayHbmPowerAndAodInventory(
     @Json(name = "dumpsys_display_excerpt") val dumpsysDisplayExcerpt: String,
     @Json(name = "dumpsys_surfaceflinger_excerpt") val dumpsysSurfaceFlingerExcerpt: String,
     @Json(name = "dumpsys_power_excerpt") val dumpsysPowerExcerpt: String,
+    @Json(name = "probed_prop_sysfs_targets") val probedPropSysfsTargets: List<SysfsNodeSnapshot> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -242,6 +267,39 @@ data class SysfsNodeSnapshot(
     @Json(name = "permissions") val permissions: String?,
     @Json(name = "selinux_label") val selinuxLabel: String?,
     @Json(name = "error") val error: String?,
+)
+
+@JsonClass(generateAdapter = true)
+data class ProprietaryExtensionAudit(
+    @Json(name = "prop_target_path_checks") val propTargetPathChecks: List<PropTargetCheck> = emptyList(),
+    @Json(name = "active_rro_apks_inspected") val activeRroApksInspected: List<OverlayApkInspection> = emptyList(),
+    @Json(name = "settings_and_systemui_fod_clues") val settingsAndSystemUiFodClues: List<String> = emptyList(),
+    @Json(name = "vendor_extension_interfaces") val vendorExtensionInterfaces: List<String> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class PropTargetCheck(
+    @Json(name = "property_key") val propertyKey: String,
+    @Json(name = "configured_path") val configuredPath: String,
+    @Json(name = "exists") val exists: Boolean,
+    @Json(name = "readable") val readable: Boolean,
+    @Json(name = "value_or_error") val valueOrError: String?,
+)
+
+@JsonClass(generateAdapter = true)
+data class OverlayApkInspection(
+    @Json(name = "package_or_target") val packageOrTarget: String,
+    @Json(name = "apk_path") val apkPath: String,
+    @Json(name = "matched_arsc_keys") val matchedArscKeys: List<String>,
+)
+
+@JsonClass(generateAdapter = true)
+data class TeeDetailedAudit(
+    @Json(name = "persist_mounts") val persistMounts: List<String> = emptyList(),
+    @Json(name = "persist_and_vendor_labels") val persistAndVendorLabels: List<FileMetadataEntry> = emptyList(),
+    @Json(name = "aidl_fingerprint_service_dump") val aidlFingerprintServiceDump: String = "",
+    @Json(name = "tee_dmesg_and_logcat_lines") val teeDmesgAndLogcatLines: List<String> = emptyList(),
+    @Json(name = "qsee_and_keymaster_processes") val qseeAndKeymasterProcesses: List<ProcessEntry> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)
@@ -264,6 +322,10 @@ data class DynamicEnrollmentTrace(
     @Json(name = "error_callbacks") val errorCallbacks: List<String>,
     @Json(name = "during_enroll_display_dump") val duringEnrollDisplayDump: String = "",
     @Json(name = "during_enroll_surfaceflinger_dump") val duringEnrollSurfaceFlingerDump: String = "",
+    @Json(name = "resolved_pids") val resolvedPids: Map<String, String> = emptyMap(),
+    @Json(name = "enrollment_progress_steps") val enrollmentProgressSteps: List<String> = emptyList(),
+    @Json(name = "binder_error_breakdown") val binderErrorBreakdown: List<String> = emptyList(),
+    @Json(name = "event_logs_matched") val eventLogsMatched: List<String> = emptyList(),
 )
 
 @JsonClass(generateAdapter = true)

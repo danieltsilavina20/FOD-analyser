@@ -42,6 +42,9 @@ data class LiveCaptureRawOutput(
     val geteventRaw: String,
     val dmesgPostRaw: String,
     val captureDurationMs: Long,
+    val sysfsTimelineRaw: String = "",
+    val surfaceFlingerSnapshotsRaw: String = "",
+    val pidProcessMapRaw: String = "",
 )
 
 interface CommandRunner {
@@ -163,20 +166,55 @@ class SuCommandRunner(
                 captureDir.mkdirs()
                 val logcatFile = File(captureDir, "live_logcat.txt")
                 val geteventFile = File(captureDir, "live_getevent.txt")
+                val sysfsFile = File(captureDir, "live_sysfs.txt")
+                val sfFile = File(captureDir, "live_sf_display.txt")
+                val targetsFile = File(captureDir, "live_sysfs_targets.txt")
                 val pidFile = File(captureDir, "live_pids.txt")
                 logcatFile.writeText("")
                 geteventFile.writeText("")
+                sysfsFile.writeText("")
+                sfFile.writeText("")
                 pidFile.writeText("")
+                if (!targetsFile.exists()) targetsFile.writeText("")
 
                 val logcatPath = shellQuote(logcatFile.absolutePath)
                 val geteventPath = shellQuote(geteventFile.absolutePath)
+                val sysfsPath = shellQuote(sysfsFile.absolutePath)
+                val sfPath = shellQuote(sfFile.absolutePath)
+                val targetsPath = shellQuote(targetsFile.absolutePath)
                 val pidPath = shellQuote(pidFile.absolutePath)
 
+                // Single root invocation launches background workers cleanly (no 220ms su-spawning toast/binder spam)
                 val startCmd = """
                     rm -f $pidPath
                     (logcat -v epoch -b main,system,events,kernel,crash -T 1 > $logcatPath 2>&1) &
                     echo $! >> $pidPath
                     (getevent -lt > $geteventPath 2>&1) &
+                    echo $! >> $pidPath
+                    (
+                      tick=0
+                      while true; do
+                        if [ -s $targetsPath ]; then
+                          ts_ms=$(date +%s%3N 2>/dev/null || echo 0)
+                          while IFS= read -r node || [ -n "${'$'}node" ]; do
+                            [ -z "${'$'}node" ] && continue
+                            if [ -r "${'$'}node" ]; then
+                              val=$(head -c 160 "${'$'}node" 2>/dev/null | tr '\n' ' ')
+                              echo "${'$'}ts_ms|${'$'}node=${'$'}val" >> $sysfsPath
+                            fi
+                          done < $targetsPath
+                        fi
+                        if [ "${'$'}tick" -eq 8 ] || [ "${'$'}((tick % 12))" -eq 0 ]; then
+                          echo "===SF_SNAP_START:${'$'}tick===" >> $sfPath
+                          dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'udfps|fod|hbm|lhbm|dim|alpha|brightness|display|layer' | head -n 90 >> $sfPath 2>/dev/null || true
+                          echo "===DISP_SNAP===" >> $sfPath
+                          dumpsys display 2>/dev/null | grep -iE 'hbm|hdr|brightness|color|state|udfps|fod' | head -n 60 >> $sfPath 2>/dev/null || true
+                          echo "===SF_SNAP_END===" >> $sfPath
+                        fi
+                        tick=$((tick + 1))
+                        sleep 0.25
+                      done
+                    ) &
                     echo $! >> $pidPath
                 """.trimIndent()
 
@@ -194,7 +232,7 @@ class SuCommandRunner(
                                   for p in $(cat $pidPath); do
                                     kill -TERM "${'$'}p" 2>/dev/null || true
                                   done
-                                  sleep 0.2
+                                  sleep 0.25
                                   for p in $(cat $pidPath); do
                                     kill -KILL "${'$'}p" 2>/dev/null || true
                                   done
@@ -206,6 +244,11 @@ class SuCommandRunner(
                                 listOf("-c", "dmesg -T 2>/dev/null || dmesg 2>/dev/null"),
                                 timeoutMs = 6_000L,
                             ).stdout
+                            val psSnapshot = execRaw(
+                                "su",
+                                listOf("-c", "ps -A -o PID,UID,NAME,ARGS 2>/dev/null || ps -A 2>/dev/null || ps 2>/dev/null"),
+                                timeoutMs = 4_000L,
+                            ).stdout
                             val endMs = System.currentTimeMillis()
                             val logText = runCatching {
                                 if (logcatFile.exists()) readTailText(logcatFile, 512 * 1024) else ""
@@ -213,11 +256,20 @@ class SuCommandRunner(
                             val eventText = runCatching {
                                 if (geteventFile.exists()) readTailText(geteventFile, 256 * 1024) else ""
                             }.getOrDefault("")
+                            val sysfsText = runCatching {
+                                if (sysfsFile.exists()) readTailText(sysfsFile, 256 * 1024) else ""
+                            }.getOrDefault("")
+                            val sfText = runCatching {
+                                if (sfFile.exists()) readTailText(sfFile, 128 * 1024) else ""
+                            }.getOrDefault("")
                             LiveCaptureRawOutput(
                                 logcatRaw = logText,
                                 geteventRaw = eventText,
                                 dmesgPostRaw = dmesgPost,
                                 captureDurationMs = (endMs - startMs).coerceAtLeast(0L),
+                                sysfsTimelineRaw = sysfsText,
+                                surfaceFlingerSnapshotsRaw = sfText,
+                                pidProcessMapRaw = psSnapshot,
                             )
                         }
                 }

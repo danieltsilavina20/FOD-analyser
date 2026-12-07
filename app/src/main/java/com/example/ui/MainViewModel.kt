@@ -5,8 +5,10 @@ import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.fod.analyzer.CrossRomDiffEngine
 import com.example.fod.analyzer.FodCausalAnalyzer
 import com.example.fod.collector.DynamicEnrollmentTracer
 import com.example.fod.collector.ElfAndVintfCollector
@@ -54,22 +56,41 @@ data class AnalyzerUiState(
     val androidLabel: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
     val isGsiSuspected: Boolean? = null,
     val previousCrashNotice: String? = null,
+    val loadedReferenceRomLabel: String? = null,
+    val referenceRomError: String? = null,
     val phase: AnalyzerPhase = AnalyzerPhase.Idle,
 )
 
-class MainViewModel @JvmOverloads constructor(
+class MainViewModel(
     application: Application,
-    private val runner: CommandRunner = SuCommandRunner(application),
-    private val causalAnalyzer: FodCausalAnalyzer = FodCausalAnalyzer(),
-    private val exporter: JsonReportExporter = JsonReportExporter(runner),
 ) : AndroidViewModel(application) {
 
-    private val staticCollector = StaticSystemCollector(
-        context = application,
-        runner = runner,
-        elfAndVintfCollector = ElfAndVintfCollector(),
-    )
-    private val dynamicTracer = DynamicEnrollmentTracer(runner)
+    private var runner: CommandRunner = SuCommandRunner(application)
+    private var causalAnalyzer: FodCausalAnalyzer = FodCausalAnalyzer()
+    private var customExporter: JsonReportExporter? = null
+    private val exporter: JsonReportExporter by lazy { customExporter ?: JsonReportExporter(runner) }
+    private val staticCollector: StaticSystemCollector by lazy {
+        StaticSystemCollector(
+            context = getApplication(),
+            runner = runner,
+            elfAndVintfCollector = ElfAndVintfCollector(),
+        )
+    }
+    private val dynamicTracer: DynamicEnrollmentTracer by lazy {
+        DynamicEnrollmentTracer(runner)
+    }
+
+    @VisibleForTesting
+    constructor(
+        application: Application,
+        runner: CommandRunner,
+        causalAnalyzer: FodCausalAnalyzer = FodCausalAnalyzer(),
+        exporter: JsonReportExporter = JsonReportExporter(runner),
+    ) : this(application) {
+        this.runner = runner
+        this.causalAnalyzer = causalAnalyzer
+        this.customExporter = exporter
+    }
 
     private val _uiState = MutableStateFlow(
         AnalyzerUiState(
@@ -81,11 +102,45 @@ class MainViewModel @JvmOverloads constructor(
 
     private var lastRootCheck = RootCheckResult(false, "non vérifié", null)
     private var currentSnapshot: StaticAuditSnapshot? = null
+    private var referenceAnalysis: FodSystemAnalysis? = null
     private var timerJob: Job? = null
 
     init {
-        refreshRootStatus()
-        refreshStorageStatus()
+        runCatching { refreshRootStatus() }
+        runCatching { refreshStorageStatus() }
+    }
+
+    fun loadReferenceSystemAnalysis(jsonText: String, fileName: String?) {
+        viewModelScope.launch {
+            val parsed = withContext(Dispatchers.Default) {
+                CrossRomDiffEngine.parseReferenceAnalysis(jsonText)
+            }
+            if (parsed != null) {
+                referenceAnalysis = parsed
+                val romTag = if (parsed.metadata.isGsiDetected) "GSI" else "Stock/Custom"
+                val label = "${parsed.metadata.deviceCodename} • Android ${parsed.metadata.androidRelease} ($romTag)" +
+                    (fileName?.let { " • $it" } ?: "")
+                _uiState.update {
+                    it.copy(
+                        loadedReferenceRomLabel = label,
+                        referenceRomError = null,
+                    )
+                }
+            } else {
+                _uiState.update {
+                    it.copy(
+                        referenceRomError = "Fichier invalide : sélectionnez un fod_system_analysis.json généré par FOD Analyzer.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearReferenceSystemAnalysis() {
+        referenceAnalysis = null
+        _uiState.update {
+            it.copy(loadedReferenceRomLabel = null, referenceRomError = null)
+        }
     }
 
     fun refreshStorageStatus() {
@@ -172,7 +227,7 @@ class MainViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             try {
                 val captureDir = File(getApplication<Application>().filesDir, "live_capture")
-                dynamicTracer.startCapture(viewModelScope, snapshot, captureDir)
+                dynamicTracer.startCapture(snapshot, captureDir)
 
                 val (method, launched) = tryOpenSystemEnrollment(launchEnrollmentActivity)
                 dynamicTracer.recordEnrollmentLaunch(method, launched)
@@ -230,10 +285,13 @@ class MainViewModel @JvmOverloads constructor(
                     displayHbmPowerAod = snapshot.displayHbmPowerAod,
                     dynamicEnrollmentTrace = trace,
                     collectorExecutionLog = snapshot.collectorLog,
+                    proprietaryExtensionAudit = snapshot.proprietaryExtensionAudit,
+                    teeDetailedAudit = snapshot.teeDetailedAudit,
                 )
 
+                val refSnapshot = referenceAnalysis
                 val diagnosticReport = withContext(Dispatchers.Default) {
-                    causalAnalyzer.analyze(fullAnalysis)
+                    causalAnalyzer.analyze(fullAnalysis, refSnapshot)
                 }
                 val exportOutcome = exporter.exportToSdcard(fullAnalysis, diagnosticReport)
 

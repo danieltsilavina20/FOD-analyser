@@ -62,10 +62,15 @@ class ElfAndVintfCollector {
         val prioritizedForElf = paths
             .filter { p ->
                 val l = p.lowercase()
-                (l.contains("fingerprint") || l.contains("biometrics") || l.contains("fod") || l.contains("goodix") || l.contains("fpc") || l.contains("silead") || l.contains("egis") || l.contains("qfp")) &&
+                (l.contains("fingerprint") || l.contains("biometrics") || l.contains("fod") || l.contains("udfps") || l.contains("goodix") || l.contains("fpc") || l.contains("silead") || l.contains("egis") || l.contains("qfp")) &&
                     (l.endsWith(".so") || l.contains("/bin/"))
             }
-            .take(16)
+            .sortedWith(
+                compareByDescending<String> { isKeyFodBinary(it) }
+                    .thenByDescending { it.contains("/vendor/") }
+                    .thenBy { it }
+            )
+            .take(20)
 
         val elfAudits = mutableListOf<ElfBinaryAudit>()
         val missingDepsSummary = mutableListOf<MissingElfDependency>()
@@ -92,11 +97,14 @@ class ElfAndVintfCollector {
                 continue
             }
 
-            if (binaryStrings.size < 6 && isKeyFodBinary(targetPath)) {
-                binaryStrings.add(extractFodBinaryStrings(targetPath, bytes))
-            }
-
             val parsed = ElfParser.parse(bytes)
+
+            if (binaryStrings.size < 8 && isKeyFodBinary(targetPath)) {
+                val baseStrings = extractFodBinaryStrings(targetPath, bytes)
+                binaryStrings.add(
+                    baseStrings.copy(elfDynsymFodSymbols = parsed.dynamicSymbols.take(80))
+                )
+            }
             val is64 = parsed.elfClass == "ELF64"
             val searchDirs = if (is64) {
                 listOf("/vendor/lib64", "/vendor/lib64/hw", "/system_ext/lib64", "/system/lib64", "/apex")
@@ -145,6 +153,7 @@ class ElfAndVintfCollector {
                     missingDependencies = missing,
                     crossPartitionWarnings = crossWarnings,
                     parseError = parsed.error,
+                    fodDynamicSymbols = parsed.dynamicSymbols.take(60),
                 )
             )
         }
@@ -215,12 +224,25 @@ class ElfAndVintfCollector {
             5_000L,
         )
 
+        val deepCollector = DeepFodExtensionCollector()
+        val (allAvcLines, parsedAvc, ctxMappings) = deepCollector.collectAllAvcAndContexts(runner, log)
+
+        val focusedAvc = avcRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val criticalAvcFromAll = parsedAvc
+            .filter { it.isFodTeeDisplayCritical }
+            .map { it.rawLine }
+        val mergedMatchedAvc = (focusedAvc + criticalAvcFromAll).distinct().take(150)
+
         return SelinuxAndPermissionsInventory(
             selinuxEnforceMode = enforceRes.stdout.trim().ifBlank { "unknown" },
-            avcDenialsMatched = avcRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() },
+            avcDenialsMatched = mergedMatchedAvc,
             sysfsAndDevLabels = devMeta,
             privappPermissionsMatched = privAppRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() },
             hardwarePermissionsXml = hwPermRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() },
+            avcDenialsAllCount = allAvcLines.size,
+            avcDenialsAllSample = allAvcLines.take(120),
+            parsedAvcDenials = parsedAvc.take(160),
+            contextMappingsMatched = ctxMappings,
         )
     }
 

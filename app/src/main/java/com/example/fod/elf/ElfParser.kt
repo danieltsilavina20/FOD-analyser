@@ -11,6 +11,7 @@ data class ElfParseResult(
     val runpath: String?,
     val dtNeeded: List<String>,
     val error: String?,
+    val dynamicSymbols: List<String> = emptyList(),
 )
 
 /**
@@ -31,6 +32,7 @@ object ElfParser {
 
     private const val SHT_STRTAB = 3L
     private const val SHT_DYNAMIC = 6L
+    private const val SHT_DYNSYM = 11L
 
     private const val DT_NULL = 0L
     private const val DT_NEEDED = 1L
@@ -89,6 +91,7 @@ object ElfParser {
                 runpath = dynamicInfo.runpath,
                 dtNeeded = dynamicInfo.needed,
                 error = null,
+                dynamicSymbols = dynamicInfo.symbols,
             )
         } catch (t: Throwable) {
             ElfParseResult(
@@ -99,6 +102,7 @@ object ElfParser {
                 runpath = null,
                 dtNeeded = emptyList(),
                 error = t.message ?: t.javaClass.simpleName,
+                dynamicSymbols = emptyList(),
             )
         }
     }
@@ -107,6 +111,7 @@ object ElfParser {
         val needed: List<String>,
         val soname: String?,
         val runpath: String?,
+        val symbols: List<String> = emptyList(),
     )
 
     private data class LoadSegment(
@@ -123,13 +128,15 @@ object ElfParser {
         val eShentsize = buf.getShort(58).toInt() and 0xFFFF
         val eShnum = buf.getShort(60).toInt() and 0xFFFF
 
-        // Strategy 1: Section headers (SHT_DYNAMIC -> linked SHT_STRTAB)
+        // Strategy 1: Section headers (SHT_DYNAMIC + SHT_DYNSYM -> linked SHT_STRTAB)
         if (eShoff > 0 && eShnum > 0 && eShentsize >= 64) {
+            var dynamicResult: DynamicParsed? = null
+            val dynsymList = mutableListOf<String>()
             for (i in 0 until eShnum) {
                 val shOff = (eShoff + i.toLong() * eShentsize).toInt()
                 if (shOff < 0 || shOff + 64 > bytes.size) break
                 val shType = buf.getInt(shOff + 4).toLong() and 0xFFFFFFFFL
-                if (shType == SHT_DYNAMIC) {
+                if (shType == SHT_DYNAMIC && dynamicResult == null) {
                     val dynOffset = buf.getLong(shOff + 24)
                     val dynSize = buf.getLong(shOff + 32)
                     val shLink = buf.getInt(shOff + 40)
@@ -140,11 +147,29 @@ object ElfParser {
                             if (strType == SHT_STRTAB) {
                                 val strOff = buf.getLong(strShOff + 24)
                                 val strSize = buf.getLong(strShOff + 32)
-                                return readDynamicEntries64(buf, bytes, dynOffset, dynSize, strOff, strSize)
+                                dynamicResult = readDynamicEntries64(buf, bytes, dynOffset, dynSize, strOff, strSize)
+                            }
+                        }
+                    }
+                } else if (shType == SHT_DYNSYM) {
+                    val symOffset = buf.getLong(shOff + 24)
+                    val symSize = buf.getLong(shOff + 32)
+                    val shLink = buf.getInt(shOff + 40)
+                    if (shLink in 0 until eShnum) {
+                        val strShOff = (eShoff + shLink.toLong() * eShentsize).toInt()
+                        if (strShOff >= 0 && strShOff + 64 <= bytes.size) {
+                            val strType = buf.getInt(strShOff + 4).toLong() and 0xFFFFFFFFL
+                            if (strType == SHT_STRTAB) {
+                                val strOff = buf.getLong(strShOff + 24)
+                                val strSize = buf.getLong(strShOff + 32)
+                                dynsymList.addAll(readDynSym64(buf, bytes, symOffset, symSize, strOff, strSize))
                             }
                         }
                     }
                 }
+            }
+            if (dynamicResult != null) {
+                return dynamicResult.copy(symbols = dynsymList.distinct().take(120))
             }
         }
 
@@ -190,11 +215,13 @@ object ElfParser {
         val eShnum = buf.getShort(48).toInt() and 0xFFFF
 
         if (eShoff > 0 && eShnum > 0 && eShentsize >= 40) {
+            var dynamicResult: DynamicParsed? = null
+            val dynsymList = mutableListOf<String>()
             for (i in 0 until eShnum) {
                 val shOff = (eShoff + i.toLong() * eShentsize).toInt()
                 if (shOff < 0 || shOff + 40 > bytes.size) break
                 val shType = buf.getInt(shOff + 4).toLong() and 0xFFFFFFFFL
-                if (shType == SHT_DYNAMIC) {
+                if (shType == SHT_DYNAMIC && dynamicResult == null) {
                     val dynOffset = buf.getInt(shOff + 16).toLong() and 0xFFFFFFFFL
                     val dynSize = buf.getInt(shOff + 20).toLong() and 0xFFFFFFFFL
                     val shLink = buf.getInt(shOff + 24)
@@ -205,11 +232,29 @@ object ElfParser {
                             if (strType == SHT_STRTAB) {
                                 val strOff = buf.getInt(strShOff + 16).toLong() and 0xFFFFFFFFL
                                 val strSize = buf.getInt(strShOff + 20).toLong() and 0xFFFFFFFFL
-                                return readDynamicEntries32(buf, bytes, dynOffset, dynSize, strOff, strSize)
+                                dynamicResult = readDynamicEntries32(buf, bytes, dynOffset, dynSize, strOff, strSize)
+                            }
+                        }
+                    }
+                } else if (shType == SHT_DYNSYM) {
+                    val symOffset = buf.getInt(shOff + 16).toLong() and 0xFFFFFFFFL
+                    val symSize = buf.getInt(shOff + 20).toLong() and 0xFFFFFFFFL
+                    val shLink = buf.getInt(shOff + 24)
+                    if (shLink in 0 until eShnum) {
+                        val strShOff = (eShoff + shLink.toLong() * eShentsize).toInt()
+                        if (strShOff >= 0 && strShOff + 40 <= bytes.size) {
+                            val strType = buf.getInt(strShOff + 4).toLong() and 0xFFFFFFFFL
+                            if (strType == SHT_STRTAB) {
+                                val strOff = buf.getInt(strShOff + 16).toLong() and 0xFFFFFFFFL
+                                val strSize = buf.getInt(strShOff + 20).toLong() and 0xFFFFFFFFL
+                                dynsymList.addAll(readDynSym32(buf, bytes, symOffset, symSize, strOff, strSize))
                             }
                         }
                     }
                 }
+            }
+            if (dynamicResult != null) {
+                return dynamicResult.copy(symbols = dynsymList.distinct().take(120))
             }
         }
 
@@ -338,6 +383,68 @@ object ElfParser {
             }
         }
         return null
+    }
+
+    private fun readDynSym64(
+        buf: ByteBuffer,
+        bytes: ByteArray,
+        symOffset: Long,
+        symSize: Long,
+        strOffset: Long,
+        strSize: Long,
+    ): List<String> = readDynSymTable(buf, bytes, symOffset, symSize, entryStride = 24, strOffset, strSize)
+
+    private fun readDynSym32(
+        buf: ByteBuffer,
+        bytes: ByteArray,
+        symOffset: Long,
+        symSize: Long,
+        strOffset: Long,
+        strSize: Long,
+    ): List<String> = readDynSymTable(buf, bytes, symOffset, symSize, entryStride = 16, strOffset, strSize)
+
+    private fun readDynSymTable(
+        buf: ByteBuffer,
+        bytes: ByteArray,
+        symOffset: Long,
+        symSize: Long,
+        entryStride: Int,
+        strOffset: Long,
+        strSize: Long,
+    ): List<String> {
+        val out = mutableListOf<String>()
+        var pos = symOffset.toInt()
+        val end = minOf((symOffset + symSize).toInt(), bytes.size - entryStride)
+        while (pos in 0..end) {
+            val stName = buf.getInt(pos).toLong() and 0xFFFFFFFFL
+            if (stName > 0L) {
+                val name = readCString(bytes, strOffset, strSize, stName)
+                if (name != null && isFodRelevantSymbol(name)) {
+                    out.add(name.take(180))
+                    if (out.size >= 120) break
+                }
+            }
+            pos += entryStride
+        }
+        return out
+    }
+
+    private fun isFodRelevantSymbol(sym: String): Boolean {
+        val sl = sym.lowercase()
+        return sl.contains("fod") ||
+            sl.contains("udfps") ||
+            sl.contains("hbm") ||
+            sl.contains("fingerprint") ||
+            sl.contains("biometric") ||
+            sl.contains("goodix") ||
+            sl.contains("optical") ||
+            sl.contains("qsee") ||
+            sl.contains("fingerdown") ||
+            sl.contains("fingerup") ||
+            sl.contains("illumination") ||
+            sl.contains("dimlayer") ||
+            sl.contains("xiaomi") ||
+            sl.contains("extension")
     }
 
     private fun readCString(bytes: ByteArray, strTableOffset: Long, strTableSize: Long, strIdx: Long): String? {

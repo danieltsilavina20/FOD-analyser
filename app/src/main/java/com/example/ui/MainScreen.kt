@@ -31,6 +31,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CompareArrows
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Folder
@@ -38,6 +40,7 @@ import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
@@ -81,6 +84,8 @@ fun MainScreen(
     onSkipEnrollAndFinalize: () -> Unit,
     onReopenEnrollSettings: () -> Unit = {},
     onFinishCapture: () -> Unit,
+    onImportReferenceRom: () -> Unit = {},
+    onClearReferenceRom: () -> Unit = {},
     onReset: () -> Unit,
 ) {
     if (uiState.phase is AnalyzerPhase.Completed || uiState.phase is AnalyzerPhase.Error) {
@@ -155,7 +160,13 @@ fun MainScreen(
                 ) { phase ->
                     when (phase) {
                         is AnalyzerPhase.Idle -> {
-                            IdleActionPanel(onStartAnalysis = onStartAnalysis)
+                            IdleActionPanel(
+                                loadedReferenceRomLabel = uiState.loadedReferenceRomLabel,
+                                referenceRomError = uiState.referenceRomError,
+                                onStartAnalysis = onStartAnalysis,
+                                onImportReferenceRom = onImportReferenceRom,
+                                onClearReferenceRom = onClearReferenceRom,
+                            )
                         }
                         is AnalyzerPhase.RunningStatic -> {
                             ProgressPanel(
@@ -407,7 +418,13 @@ private fun EnvironmentCard(
 }
 
 @Composable
-private fun IdleActionPanel(onStartAnalysis: () -> Unit) {
+private fun IdleActionPanel(
+    loadedReferenceRomLabel: String?,
+    referenceRomError: String?,
+    onStartAnalysis: () -> Unit,
+    onImportReferenceRom: () -> Unit,
+    onClearReferenceRom: () -> Unit,
+) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(24.dp),
@@ -439,10 +456,87 @@ private fun IdleActionPanel(onStartAnalysis: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurface,
             )
             Text(
-                text = "Inspecte le matériel, les binaires ELF, les HAL HIDL/AIDL, VINTF, SELinux, Display/HBM et trace une véritable tentative d'enrôlement sans rien modifier.",
+                text = "Inspecte le matériel, les binaires ELF, les HAL HIDL/AIDL, VINTF, SELinux, TEE, Display/HBM et trace une véritable tentative d'enrôlement sans rien modifier.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+
+            if (!loadedReferenceRomLabel.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CompareArrows,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.label_reference_rom_loaded),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Text(
+                                text = loadedReferenceRomLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = onClearReferenceRom,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("clear_reference_rom_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = stringResource(R.string.btn_clear_reference_rom),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!referenceRomError.isNullOrBlank()) {
+                Text(
+                    text = referenceRomError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            OutlinedButton(
+                onClick = onImportReferenceRom,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("import_reference_rom_button"),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.UploadFile,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.btn_import_reference_rom),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
+
             Button(
                 onClick = onStartAnalysis,
                 modifier = Modifier
@@ -709,6 +803,39 @@ private fun CompletedReportPanel(
                     value = report.gsiMinimalPatchRecommendations.size.toString(),
                     modifier = Modifier.weight(1f),
                 )
+                MetricTile(
+                    label = stringResource(R.string.label_cil_rules),
+                    value = report.avcCilSynthesizedRules.size.toString(),
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            if (report.fingerDownCausalTrace != null || report.crossRomDiff != null) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        report.fingerDownCausalTrace?.let { fdt ->
+                            Text(
+                                text = "Trace Finger-Down : ${fdt.verdict}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                        report.crossRomDiff?.let { diff ->
+                            Text(
+                                text = "Diff Cross-ROM : ${diff.priorityGsiFixes.size} correctif(s) prioritaire(s) vs ${diff.referenceRomClassification}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -1,36 +1,47 @@
 package com.example.fod.analyzer
 
+import com.example.fod.collector.DynamicEnrollmentTracer
+import com.example.fod.collector.StaticSystemCollector
 import com.example.fod.model.CausalStageResult
 import com.example.fod.model.ComparisonSignature
 import com.example.fod.model.ComponentAnomaly
+import com.example.fod.model.CorrelatedTouchEvent
+import com.example.fod.model.CrossRomComparisonResult
 import com.example.fod.model.DiagnosticMetadata
+import com.example.fod.model.DynamicEnrollmentTrace
 import com.example.fod.model.EpistemicStatus
 import com.example.fod.model.ExecutiveSummary
+import com.example.fod.model.FingerDownCausalTrace
 import com.example.fod.model.FirstBreakpointAnalysis
 import com.example.fod.model.FodDiagnosticReport
 import com.example.fod.model.FodSystemAnalysis
 import com.example.fod.model.GsiPatchRecommendation
 import com.example.fod.model.InaccessibleItem
 import com.example.fod.model.RankedHypothesis
+import com.example.fod.model.SynthesizedCilRule
 import com.example.fod.model.TimelineEvent
 import com.example.fod.model.VerifiedFact
 import com.example.fod.root.SuCommandRunner
+import kotlin.math.roundToLong
 
 /**
  * Deterministic 100% offline causal inference engine for FOD / UDFPS diagnostics.
- * Separates VERIFIED_FACT, HYPOTHESIS, and INACCESSIBLE items and detects the first
- * breakpoint across the 7-stage FOD hardware/software contract.
+ * Separates VERIFIED_FACT, HYPOTHESIS, and INACCESSIBLE items, synthesizes CIL rules,
+ * computes a Finger-Down Causal Trace, and optionally diffs against a working reference ROM.
  */
 class FodCausalAnalyzer {
 
-    fun analyze(analysis: FodSystemAnalysis): FodDiagnosticReport {
+    fun analyze(
+        analysis: FodSystemAnalysis,
+        referenceAnalysis: FodSystemAnalysis? = null,
+    ): FodDiagnosticReport {
         val verifiedFacts = mutableListOf<VerifiedFact>()
         val inaccessibleItems = mutableListOf<InaccessibleItem>()
         val anomalies = mutableListOf<ComponentAnomaly>()
         val hypotheses = mutableListOf<RankedHypothesis>()
         val patches = mutableListOf<GsiPatchRecommendation>()
 
-        // 1. Collect Inaccessible Items transparently from collector log
+        // 1. Collect Inaccessible Items transparently from collector log & unreadable sysfs
         analysis.collectorExecutionLog.filter { it.status == "INACCESSIBLE" }.forEachIndexed { idx, entry ->
             inaccessibleItems.add(
                 InaccessibleItem(
@@ -69,7 +80,7 @@ class FodCausalAnalyzer {
             VerifiedFact(
                 id = "FACT_ROM_CLASS",
                 category = "build",
-                statement = if (analysis.metadata.isGsiDetected) "Image GSI / Treble détectée" else "ROM Stock / Constructeur détectée",
+                statement = if (analysis.metadata.isGsiDetected) "Image GSI / Treble détectée" else "ROM Stock / Custom ROM détectée",
                 exactPathOrKey = "ro.system.build.fingerprint",
                 observedValue = analysis.metadata.buildFingerprint,
                 evidenceRef = "metadata.gsi_indicators",
@@ -83,7 +94,8 @@ class FodCausalAnalyzer {
         }
         val hasBioProcess = analysis.halVintfBinder.biometricAndDisplayProcesses.any {
             val p = it.processName.lowercase()
-            p.contains("fingerprint") || p.contains("biometrics") || p.contains("goodix") || p.contains("fpc") || p.contains("silead") || p.contains("egis")
+            !p.contains("fodanalyzer") &&
+                (p.contains("fingerprint") || p.contains("biometrics") || p.contains("goodix") || p.contains("fpc") || p.contains("silead") || p.contains("egis"))
         }
 
         verifiedFacts.add(
@@ -96,6 +108,35 @@ class FodCausalAnalyzer {
                 evidenceRef = "hal_vintf_binder",
             )
         )
+
+        // Check proprietary HBM/FOD property target paths (e.g. persist.sys.hbmservice_file ENOENT)
+        val brokenPropTargets = analysis.proprietaryExtensionAudit?.propTargetPathChecks
+            ?.filter { !it.exists }
+            .orEmpty()
+        if (brokenPropTargets.isNotEmpty()) {
+            val firstBroken = brokenPropTargets.first()
+            verifiedFacts.add(
+                VerifiedFact(
+                    id = "FACT_BROKEN_HBM_PROP_PATH",
+                    category = "proprietary_extension",
+                    statement = "Propriété HBM/FOD pointe vers un nœud sysfs inexistant (${firstBroken.configuredPath})",
+                    exactPathOrKey = firstBroken.propertyKey,
+                    observedValue = "${firstBroken.configuredPath} -> ${firstBroken.valueOrError}",
+                    evidenceRef = "proprietary_extension_audit.prop_target_path_checks",
+                )
+            )
+            anomalies.add(
+                ComponentAnomaly(
+                    id = "ANOM_BROKEN_HBM_PROP_TARGET",
+                    component = firstBroken.propertyKey,
+                    anomalyType = "MISSING_SYSFS_TARGET",
+                    severity = "CRITICAL",
+                    epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                    details = "${firstBroken.propertyKey}=${firstBroken.configuredPath} est introuvable (ENOENT) alors que le noyau expose d'autres nœuds FOD/HBM.",
+                    evidenceRefs = listOf("proprietary_extension_audit.prop_target_path_checks", "display_hbm_power_aod"),
+                )
+            )
+        }
 
         val missingElfDeps = analysis.nativeBinariesElf.missingDependenciesSummary
         if (missingElfDeps.isNotEmpty()) {
@@ -139,7 +180,6 @@ class FodCausalAnalyzer {
             )
         }
 
-        // UDFPS config checks
         val hasUdfpsCoords = analysis.udfpsAndSensor.udfpsSensorLocations.any { it.xPx != null && it.yPx != null } ||
             analysis.udfpsAndSensor.frameworkResUdfpsConfigs.isNotEmpty() ||
             analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty() ||
@@ -156,14 +196,15 @@ class FodCausalAnalyzer {
             )
         )
 
-        // SELinux AVC denials
+        // SELinux AVC denials + CIL Synthesis
         val avcDenials = analysis.selinuxPermissions.avcDenialsMatched
+        val cilRules = SelinuxCilSynthesizer.synthesize(analysis.selinuxPermissions)
         if (avcDenials.isNotEmpty()) {
             verifiedFacts.add(
                 VerifiedFact(
                     id = "FACT_SELINUX_AVC",
                     category = "selinux",
-                    statement = "${avcDenials.size} refus SELinux avc: denied liés à la biométrie/FOD/HBM détectés",
+                    statement = "${avcDenials.size} refus SELinux avc: denied liés à la biométrie/FOD/TEE détectés (${cilRules.size} règles CIL synthétisées)",
                     exactPathOrKey = "dmesg / logcat avc",
                     observedValue = avcDenials.first(),
                     evidenceRef = "selinux_permissions.avc_denials_matched",
@@ -176,37 +217,101 @@ class FodCausalAnalyzer {
                     anomalyType = "AVC_DENIED",
                     severity = "HIGH",
                     epistemicStatus = EpistemicStatus.VERIFIED_FACT,
-                    details = "Refus SELinux détectés (${avcDenials.size}) pouvant bloquer le HAL, les sysfs HBM ou SystemUI.",
-                    evidenceRefs = listOf("selinux_permissions.avc_denials_matched"),
+                    details = "Refus SELinux détectés (${avcDenials.size}), incluant ${cilRules.count { it.isFodTeeDisplayCritical }} règle(s) critique(s) FOD/TEE/Display.",
+                    evidenceRefs = listOf("selinux_permissions.avc_denials_matched", "avc_cil_synthesized_rules"),
                 )
             )
         }
 
-        // Dynamic trace evaluation
+        // TEE / persist unlabeled anomaly detection
+        val teeUnlabeledPersist = avcDenials.any {
+            it.contains("unlabeled", true) && (it.contains("qseecomd", true) || it.contains("persist", true) || it.contains("tee", true))
+        } || analysis.teeDetailedAudit?.persistAndVendorLabels?.any {
+            it.selinuxLabel?.contains("unlabeled", true) == true
+        } == true
+        if (teeUnlabeledPersist) {
+            anomalies.add(
+                ComponentAnomaly(
+                    id = "ANOM_TEE_PERSIST_UNLABELED",
+                    component = "qseecomd / /mnt/vendor/persist",
+                    anomalyType = "TEE_SELINUX_UNLABELED",
+                    severity = "CRITICAL",
+                    epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                    details = "Le démon TEE (qseecomd) subit un refus SELinux sur /mnt/vendor/persist étiqueté 'unlabeled' sous GSI, bloquant l'accès aux données de calibration/clés biométriques.",
+                    evidenceRefs = listOf("selinux_permissions.avc_denials_matched", "tee_detailed_audit"),
+                )
+            )
+        }
+
+        // 3. Dynamic trace evaluation (with strict false-positive filtering)
         val trace = analysis.dynamicEnrollmentTrace
         val timeline = buildChronologicalTimeline(trace)
         val hasTouch = trace.touchEventsCaptured.isNotEmpty() ||
-            trace.logcatMatchedLines.any { it.contains("fingerdown", true) || it.contains("onPointerDown", true) || it.contains("udfps", true) }
-        val hbmChanged = trace.hbmSysfsTimeline.any { it.changedFromBaseline }
+            trace.logcatMatchedLines.any { it.contains("fingerdown", true) || it.contains("onPointerDown", true) || it.contains("sendUdfpsPointerDown", true) }
+
+        val hbmChanged = trace.hbmSysfsTimeline.any {
+            it.changedFromBaseline &&
+                !it.path.endsWith("/fod_test") &&
+                !StaticSystemCollector.isSysfsErrorOutput(it.value)
+        }
+        val hbmFatalUiFailure = trace.logcatMatchedLines.any { l ->
+            val ll = l.lowercase()
+            (ll.contains("udfpsdisplaymode") && ll.contains("ondisabled is null")) ||
+                (ll.contains("bufferqueueproducer") && ll.contains("disconnect: not connected")) ||
+                ll.contains("error -19 (no_init)")
+        } || analysis.displayHbmPowerAod.dumpsysDisplayExcerpt.contains("mHbmData=null", ignoreCase = true)
+
         val hbmLogTriggered = trace.logcatMatchedLines.any { l ->
             val ll = l.lowercase()
-            ll.contains("hbm") || ll.contains("lhbm") || ll.contains("dimlayer") || ll.contains("illumination") || ll.contains("fod_status") || ll.contains("udfpsoverlay")
-        } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod", true) } ||
-            trace.duringEnrollSurfaceFlingerDump.lowercase().let { sf ->
-                sf.contains("udfps") || sf.contains("fod") || sf.contains("hbm") || sf.contains("dim")
-            }
+            !ll.contains("ondisabled is null") &&
+                !ll.contains("not connected") &&
+                !ll.contains("mhbmdata=null") &&
+                (ll.contains("hbm enabled") || ll.contains("hbm_mode") || ll.contains("lhbm") ||
+                    ll.contains("dimlayer") || ll.contains("illumination") || ll.contains("fod_status") ||
+                    ll.contains("fod_ui") || ll.contains("enablehbm"))
+        } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod_ui", true) }
+
+        val hasCallbackNullError = trace.errorCallbacks.any {
+            it.contains("callback null", true) || it.contains("ondisabled is null", true)
+        } || trace.binderErrorBreakdown.any {
+            it.contains("callback null", true) || it.contains("deadobject", true)
+        }
+
+        if (hasCallbackNullError) {
+            anomalies.add(
+                ComponentAnomaly(
+                    id = "ANOM_UDFPS_CALLBACK_NULL",
+                    component = "FingerprintCallback / UdfpsDisplayMode",
+                    anomalyType = "NULL_BINDER_CALLBACK",
+                    severity = "CRITICAL",
+                    epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                    details = "Des callbacks UDFPS critiques sont nuls durant l'enrôlement (sendUdfpsPointerDown callback null / UdfpsDisplayMode onDisabled is null), rompant la synchronisation entre Settings, SystemUI et le HAL.",
+                    evidenceRefs = listOf("dynamic_enrollment_trace.error_callbacks", "dynamic_enrollment_trace.binder_error_breakdown"),
+                )
+            )
+        }
 
         val hasChallenge = trace.challengeEvents.isNotEmpty() ||
             trace.logcatMatchedLines.any { it.contains("generateChallenge", true) || it.contains("preEnroll", true) }
-        val hasAcquireOrSuccess = trace.enrollCallbacks.any {
-            it.contains("onAcquired", true) || it.contains("onEnrollResult", true) || it.contains("remaining=", true)
+
+        val hasRealEnrollProgress = DynamicEnrollmentTracer.hasRealEnrollProgress(
+            logcatLines = trace.logcatMatchedLines,
+            enrollCallbacks = trace.enrollCallbacks,
+            preDumpsys = trace.preEnrollFingerprintDumpsys,
+            postDumpsys = trace.postEnrollFingerprintDumpsys,
+        )
+        val hasVendorAcquireHintOnly = !hasRealEnrollProgress && trace.enrollCallbacks.any {
+            it.contains("onAcquired", true)
         }
         val hasEnrollSuccess = trace.logcatMatchedLines.any {
-            it.contains("remaining=0", true) || it.contains("EnrollResult", true) && it.contains("remaining: 0", true)
+            it.contains("remaining=0", true) || (it.contains("EnrollResult", true) && it.contains("remaining: 0", true))
         }
-        val hasEnrollError = trace.errorCallbacks.isNotEmpty()
+        val hasBlockingError = hasCallbackNullError || trace.errorCallbacks.any {
+            val ll = it.lowercase()
+            ll.contains("onerror") || ll.contains("error -19") || ll.contains("not connected") || ll.contains("tee")
+        }
 
-        // 3. Evaluate 7 Causal Stages
+        // 4. Evaluate 7 Causal Stages strictly
         val stage1Ok = hasBiometricHal && hasBioProcess && missingElfDeps.isEmpty()
         val stage2Ok = analysis.udfpsAndSensor.hasFingerprintFeature && hasUdfpsCoords
         val stage3Ok = analysis.packagesOverlaysInit.biometricRelatedPackages.any { it.packageName.contains("systemui") } &&
@@ -215,9 +320,9 @@ class FodCausalAnalyzer {
                 analysis.packagesOverlaysInit.overlayListMatched.isNotEmpty() ||
                 hasUdfpsCoords)
         val stage4Ok = !trace.enrollmentAttempted || hasTouch
-        val stage5Ok = !trace.enrollmentAttempted || hbmChanged || hbmLogTriggered
-        val stage6Ok = !trace.enrollmentAttempted || (hasChallenge && !hasEnrollError) || hasAcquireOrSuccess
-        val stage7Ok = !trace.enrollmentAttempted || hasAcquireOrSuccess
+        val stage5Ok = !trace.enrollmentAttempted || hbmChanged || (hbmLogTriggered && !hbmFatalUiFailure)
+        val stage6Ok = !trace.enrollmentAttempted || (hasChallenge && !hasBlockingError)
+        val stage7Ok = !trace.enrollmentAttempted || (hasRealEnrollProgress && !hasCallbackNullError)
 
         val stages = listOf(
             CausalStageResult(
@@ -289,16 +394,17 @@ class FodCausalAnalyzer {
                 },
                 epistemicStatus = when {
                     !trace.enrollmentAttempted -> EpistemicStatus.INACCESSIBLE
-                    analysis.displayHbmPowerAod.hbmAndFodSysfsNodes.isEmpty() && !hbmLogTriggered -> EpistemicStatus.HYPOTHESIS
+                    analysis.displayHbmPowerAod.hbmAndFodSysfsNodes.isEmpty() && !hbmLogTriggered && !hbmFatalUiFailure -> EpistemicStatus.HYPOTHESIS
                     else -> EpistemicStatus.VERIFIED_FACT
                 },
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     hbmChanged -> "Transition sysfs HBM/luminosité observée (${trace.hbmSysfsTimeline.count { it.changedFromBaseline }} échantillons modifiés)."
+                    hbmFatalUiFailure -> "Échec d'illumination HBM/Overlay vérifié : mHbmData=null / UdfpsDisplayMode onDisabled is null / Surface disconnect -19 et sysfs HBM inchangé."
                     hbmLogTriggered -> "Activité HBM/dimlayer observée dans les logs Display/SystemUI."
-                    else -> "Aucune activation HBM ou nœud FOD sysfs modifié pendant l'appui tactile."
+                    else -> "Aucune activation HBM ni transition sur les nœuds FOD sysfs pendant l'appui tactile."
                 },
-                evidenceRefs = listOf("display_hbm_power_aod", "dynamic_enrollment_trace.hbm_sysfs_timeline"),
+                evidenceRefs = listOf("display_hbm_power_aod", "dynamic_enrollment_trace.hbm_sysfs_timeline", "dynamic_enrollment_trace.logcat_matched_lines"),
             ),
             CausalStageResult(
                 stageIndex = 6,
@@ -312,11 +418,11 @@ class FodCausalAnalyzer {
                 epistemicStatus = EpistemicStatus.VERIFIED_FACT,
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
-                    hasEnrollError -> "Erreur(s) capturée(s) durant l'enrôlement : ${trace.errorCallbacks.firstOrNull()}"
-                    hasChallenge -> "Challenge TEE / appel enroll observé (${trace.challengeEvents.size} événements)."
+                    hasBlockingError -> "Rupture Binder/Callback durant l'enrôlement : ${trace.binderErrorBreakdown.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
+                    hasChallenge -> "Challenge TEE / appel enroll observé (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
                     else -> "Aucun challenge TEE ni callback HAL enroll observé dans la trace."
                 },
-                evidenceRefs = listOf("dynamic_enrollment_trace.challenge_events", "dynamic_enrollment_trace.error_callbacks"),
+                evidenceRefs = listOf("dynamic_enrollment_trace.challenge_events", "dynamic_enrollment_trace.error_callbacks", "dynamic_enrollment_trace.binder_error_breakdown"),
             ),
             CausalStageResult(
                 stageIndex = 7,
@@ -331,14 +437,15 @@ class FodCausalAnalyzer {
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     hasEnrollSuccess -> "Enrôlement complété (remaining=0) avec callbacks HAL valides."
-                    hasAcquireOrSuccess -> "Callbacks onAcquired/onEnrollResult reçus (${trace.enrollCallbacks.size} lignes)."
-                    else -> "Aucun callback d'acquisition capteur reçu pendant l'enrôlement."
+                    hasRealEnrollProgress -> "Progression d'enrôlement vérifiée (onEnrollResult / incrément dumpsys)."
+                    hasVendorAcquireHintOnly -> "Seuls des indices onAcquired vendor ont été émis sans aucun onEnrollResult ni incrément d'empreinte."
+                    else -> "Aucun callback d'enrôlement capteur reçu pendant la tentative."
                 },
-                evidenceRefs = listOf("dynamic_enrollment_trace.enroll_callbacks"),
+                evidenceRefs = listOf("dynamic_enrollment_trace.enroll_callbacks", "dynamic_enrollment_trace.enrollment_progress_steps"),
             ),
         )
 
-        // 4. Identify First Breakpoint
+        // 5. Identify First Breakpoint
         val firstFailedStage = stages.firstOrNull { it.status == "FAIL" }
         val firstBreakpoint = if (firstFailedStage != null) {
             val firstErrorTime = timeline.firstOrNull { it.severity == "ERROR" }?.relativeMs
@@ -371,15 +478,27 @@ class FodCausalAnalyzer {
             )
         }
 
-        // 5. Generate Ranked Hypotheses & GSI Minimal Patch Recommendations (zero vendor/boot edits)
+        // 6. Finger-Down Causal Trace & Cross-ROM Diff
+        val fingerDownTrace = buildFingerDownCausalTrace(
+            trace = trace,
+            hbmChanged = hbmChanged,
+            hasCallbackNullError = hasCallbackNullError,
+            hasRealEnrollProgress = hasRealEnrollProgress,
+        )
+        val crossRomDiff = referenceAnalysis?.let { CrossRomDiffEngine.compare(it, analysis) }
+
+        // 7. Ranked Hypotheses & Minimal GSI Patch Recommendations (zero vendor/boot edits)
         buildHypothesesAndGsiPatches(
             analysis = analysis,
             firstBreakpoint = firstBreakpoint,
             hasBiometricHal = hasBiometricHal,
             hasUdfpsCoords = hasUdfpsCoords,
             hbmChanged = hbmChanged,
-            hbmLogTriggered = hbmLogTriggered,
-            avcDenials = avcDenials,
+            hbmLogTriggered = hbmLogTriggered && !hbmFatalUiFailure,
+            hasCallbackNullError = hasCallbackNullError,
+            teeUnlabeledPersist = teeUnlabeledPersist,
+            cilRules = cilRules,
+            crossRomDiff = crossRomDiff,
             hypotheses = hypotheses,
             patches = patches,
         )
@@ -392,15 +511,16 @@ class FodCausalAnalyzer {
             !analysis.metadata.rootGranted -> "PARTIAL_NO_ROOT"
             firstBreakpoint.breakpointDetected -> "BREAKPOINT_${firstBreakpoint.stageId}"
             !trace.enrollmentAttempted -> "STATIC_ONLY_OK"
-            hasEnrollError -> "ENROLL_WITH_ERRORS"
+            hasBlockingError -> "ENROLL_WITH_ERRORS"
             else -> "FOD_CHAIN_OPERATIONAL"
         }
 
         val outcome = when {
             !trace.enrollmentAttempted -> "NOT_ATTEMPTED"
             hasEnrollSuccess -> "SUCCESS"
-            hasAcquireOrSuccess && !hasEnrollError -> "PARTIAL_ACQUIRED"
-            hasEnrollError -> "FAILED_WITH_CALLBACK_ERROR"
+            hasRealEnrollProgress && !hasBlockingError -> "PARTIAL_ENROLLED"
+            hasBlockingError -> "FAILED_WITH_CALLBACK_ERROR"
+            hasVendorAcquireHintOnly -> "FAILED_ACQUIRED_ONLY_NO_PROGRESS"
             else -> "NO_SENSOR_RESPONSE"
         }
 
@@ -451,12 +571,134 @@ class FodCausalAnalyzer {
             causalPipelineStages = stages,
             firstBreakpoint = firstBreakpoint,
             chronologicalTimeline = timeline,
+            fingerDownCausalTrace = fingerDownTrace,
+            avcCilSynthesizedRules = cilRules,
+            crossRomDiff = crossRomDiff,
             verifiedFacts = verifiedFacts,
             inaccessibleInformation = inaccessibleItems,
             anomaliesAndDependencies = anomalies,
             hypothesesRanked = hypotheses.sortedByDescending { it.confidenceScore }.mapIndexed { idx, h -> h.copy(rank = idx + 1) },
             gsiMinimalPatchRecommendations = patches,
             comparisonSignature = signature,
+        )
+    }
+
+    private fun buildFingerDownCausalTrace(
+        trace: DynamicEnrollmentTrace,
+        hbmChanged: Boolean,
+        hasCallbackNullError: Boolean,
+        hasRealEnrollProgress: Boolean,
+    ): FingerDownCausalTrace {
+        val touchEvents = trace.touchEventsCaptured
+        val downEv = touchEvents.firstOrNull {
+            it.code.contains("BTN_TOUCH") && (it.value.equals("DOWN", true) || it.value == "1")
+        } ?: touchEvents.firstOrNull()
+        val downTimeSec = downEv?.timestampSec?.toDoubleOrNull()
+
+        val upEv = if (downEv != null) {
+            val downIdx = touchEvents.indexOf(downEv)
+            touchEvents.drop(downIdx + 1).firstOrNull {
+                it.code.contains("BTN_TOUCH") && (it.value.equals("UP", true) || it.value == "0")
+            }
+        } else null
+        val upTimeSec = upEv?.timestampSec?.toDoubleOrNull()
+
+        val durationMs = if (downTimeSec != null && upTimeSec != null && upTimeSec >= downTimeSec) {
+            ((upTimeSec - downTimeSec) * 1000.0).roundToLong()
+        } else null
+
+        val correlated = mutableListOf<CorrelatedTouchEvent>()
+
+        if (downEv != null) {
+            correlated.add(
+                CorrelatedTouchEvent(
+                    relativeToTouchMs = 0L,
+                    layer = "Input Kernel",
+                    source = "getevent",
+                    processName = "touch_driver",
+                    summary = "${downEv.device} ${downEv.code}=${downEv.value} (début fenêtre tactile)",
+                )
+            )
+        }
+        if (upEv != null) {
+            correlated.add(
+                CorrelatedTouchEvent(
+                    relativeToTouchMs = durationMs,
+                    layer = "Input Kernel",
+                    source = "getevent",
+                    processName = "touch_driver",
+                    summary = "${upEv.device} ${upEv.code}=${upEv.value} (fin fenêtre tactile)",
+                )
+            )
+        }
+
+        trace.hbmSysfsTimeline.filter { it.changedFromBaseline }.take(15).forEach { sample ->
+            correlated.add(
+                CorrelatedTouchEvent(
+                    relativeToTouchMs = sample.offsetMs,
+                    layer = "Display / HBM Sysfs",
+                    source = "sysfs_poller",
+                    processName = "kernel",
+                    summary = "${sample.path} -> ${sample.value}",
+                )
+            )
+        }
+
+        val pidRegex = Regex("""^\d+\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+""")
+        val keyLogLines = (trace.binderErrorBreakdown + trace.enrollCallbacks + trace.errorCallbacks + trace.challengeEvents)
+            .distinct()
+            .filter { l ->
+                val ll = l.lowercase()
+                ll.contains("pointerdown") || ll.contains("pointerup") ||
+                    ll.contains("udfpsdisplaymode") || ll.contains("bufferqueueproducer") ||
+                    ll.contains("onacquired") || ll.contains("onenroll") ||
+                    ll.contains("gf_hal") || ll.contains("hbm") ||
+                    ll.contains("generatechallenge") || ll.contains("onerror") ||
+                    ll.contains("avc:")
+            }
+            .take(50)
+
+        for (line in keyLogLines) {
+            val pid = pidRegex.find(line)?.groupValues?.get(1)
+            val procName = pid?.let { trace.resolvedPids[it] }
+            val ll = line.lowercase()
+            val layer = when {
+                ll.contains("udfpsdisplaymode") || ll.contains("bufferqueue") || ll.contains("hbm") -> "SystemUI / SurfaceFlinger"
+                ll.contains("fingerprintcallback") || ll.contains("pointerdown") || ll.contains("pointerup") -> "Framework / Settings Callback"
+                ll.contains("gf_hal") || ll.contains("onacquired") || ll.contains("onenroll") -> "Fingerprint HAL / Callbacks"
+                ll.contains("avc:") -> "SELinux"
+                else -> "BiometricService"
+            }
+            correlated.add(
+                CorrelatedTouchEvent(
+                    relativeToTouchMs = null,
+                    layer = layer,
+                    source = "logcat",
+                    processName = procName ?: pid?.let { "pid=$it" },
+                    summary = line.take(260),
+                )
+            )
+        }
+
+        val verdict = when {
+            !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
+            downEv == null -> "Aucun appui BTN_TOUCH détecté dans getevent pendant la capture."
+            !hbmChanged && hasCallbackNullError -> "Rupture critique durant l'appui (${durationMs ?: 0}ms) : callback UDFPS nul (sendUdfpsPointerDown / onDisabled is null) et aucune transition HBM sysfs."
+            !hbmChanged && !hasRealEnrollProgress -> "Appui tactile capturé (${durationMs ?: 0}ms), mais aucune illumination HBM sysfs ni progression onEnrollResult."
+            hasRealEnrollProgress && hbmChanged -> "Chaîne Finger-Down -> HBM -> progression capteur observée avec succès."
+            else -> "Fenêtre tactile capturée (${durationMs ?: 0}ms) ; vérifier la séquence corrélée ci-dessus."
+        }
+
+        return FingerDownCausalTrace(
+            touchWindowDetected = downEv != null,
+            firstDownTimestampSec = downEv?.timestampSec,
+            firstUpTimestampSec = upEv?.timestampSec,
+            touchDurationMs = durationMs,
+            correlatedEvents = correlated,
+            hbmSysfsTransitionDetected = hbmChanged,
+            callbackNullErrorsDetected = hasCallbackNullError,
+            halEnrollProgressDetected = hasRealEnrollProgress,
+            verdict = verdict,
         )
     }
 
@@ -467,10 +709,83 @@ class FodCausalAnalyzer {
         hasUdfpsCoords: Boolean,
         hbmChanged: Boolean,
         hbmLogTriggered: Boolean,
-        avcDenials: List<String>,
+        hasCallbackNullError: Boolean,
+        teeUnlabeledPersist: Boolean,
+        cilRules: List<SynthesizedCilRule>,
+        crossRomDiff: CrossRomComparisonResult?,
         hypotheses: MutableList<RankedHypothesis>,
         patches: MutableList<GsiPatchRecommendation>,
     ) {
+        val brokenPropTargets = analysis.proprietaryExtensionAudit?.propTargetPathChecks
+            ?.filter { !it.exists }
+            .orEmpty()
+        if (brokenPropTargets.isNotEmpty()) {
+            val bad = brokenPropTargets.first()
+            val candidateSysfs = analysis.displayHbmPowerAod.hbmAndFodSysfsNodes
+                .filter { it.readable && !it.path.endsWith("/fod_test") && (it.path.endsWith("/hbm") || it.path.endsWith("/fod_ui") || it.path.endsWith("/disp_param")) }
+                .map { it.path }
+            hypotheses.add(
+                RankedHypothesis(
+                    id = "HYP_WRONG_HBM_PROP_PATH",
+                    rank = 1,
+                    confidenceScore = 0.96,
+                    title = "Chemin sysfs HBM GSI invalide (${bad.propertyKey})",
+                    explanation = "La propriété GSI ${bad.propertyKey}=${bad.configuredPath} pointe vers un fichier inexistant (ENOENT) alors que le noyau expose les nœuds FOD/HBM ${candidateSysfs.joinToString()}.",
+                    supportingEvidence = listOf(
+                        "${bad.propertyKey}=${bad.configuredPath} -> ENOENT",
+                        "Nœuds sysfs détectés : ${candidateSysfs.ifEmpty { listOf("voir display_hbm_power_aod") }.joinToString()}",
+                    ),
+                    contradictingEvidence = emptyList(),
+                    verificationCommand = "ls -la ${bad.configuredPath} ${candidateSysfs.firstOrNull().orEmpty()}",
+                )
+            )
+            patches.add(
+                GsiPatchRecommendation(
+                    id = "PATCH_GSI_FIX_HBM_PROP",
+                    priority = "CRITICAL",
+                    targetPartitionScope = "system_ext / product prop",
+                    title = "Corriger ${bad.propertyKey} vers le nœud HBM réel du panneau",
+                    rationale = "Le pont HBM GSI échoue silencieusement parce que le chemin sysfs configuré n'existe pas sur cet appareil.",
+                    patchType = "SYSTEM_EXT_PROP",
+                    exactTarget = "/system_ext/etc/build.prop (${bad.propertyKey})",
+                    proposedChange = "${bad.propertyKey}=${candidateSysfs.firstOrNull() ?: "/sys/devices/platform/soc/soc:qcom,dsi-display/hbm"}",
+                    verificationSteps = listOf(
+                        "Redémarrer et relancer FOD Analyzer pour confirmer hbm_sysfs_timeline[].changed_from_baseline == true",
+                    ),
+                )
+            )
+        }
+
+        if (teeUnlabeledPersist) {
+            hypotheses.add(
+                RankedHypothesis(
+                    id = "HYP_TEE_PERSIST_UNLABELED",
+                    rank = 1,
+                    confidenceScore = 0.95,
+                    title = "Refus SELinux sur /mnt/vendor/persist bloquant le TEE (qseecomd)",
+                    explanation = "qseecomd (u:r:tee:s0) reçoit avc: denied { search } sur /mnt/vendor/persist étiqueté u:object_r:unlabeled:s0 sous GSI, pouvant empêcher le chargement des données de calibration ou clés TA.",
+                    supportingEvidence = analysis.selinuxPermissions.avcDenialsMatched.filter { it.contains("unlabeled") || it.contains("qseecomd") }.take(3),
+                    contradictingEvidence = emptyList(),
+                    verificationCommand = "ls -ldZ /mnt/vendor/persist; dmesg | grep -iE 'qseecomd|unlabeled'",
+                )
+            )
+        }
+
+        if (hasCallbackNullError) {
+            hypotheses.add(
+                RankedHypothesis(
+                    id = "HYP_UDFPS_CALLBACK_NULL",
+                    rank = 1,
+                    confidenceScore = 0.94,
+                    title = "Callback UDFPS/DisplayMode nul entre Settings, SystemUI et SurfaceFlinger",
+                    explanation = "Les erreurs 'sendUdfpsPointerDown, callback null' et 'UdfpsDisplayMode: disable | onDisabled is null' montrent que SystemUI/Settings n'a pas enregistré de contrôleur Display/UDFPS valide pour ce capteur.",
+                    supportingEvidence = analysis.dynamicEnrollmentTrace.binderErrorBreakdown.take(4),
+                    contradictingEvidence = emptyList(),
+                    verificationCommand = "logcat -d | grep -iE 'FingerprintCallback|UdfpsDisplayMode|BufferQueueProducer'",
+                )
+            )
+        }
+
         if (!hasBiometricHal || analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) {
             hypotheses.add(
                 RankedHypothesis(
@@ -498,7 +813,7 @@ class FodCausalAnalyzer {
                     exactTarget = "/system_ext/etc/build.prop & /system_ext/etc/vintf/compatibility_matrix.xml",
                     proposedChange = "Vérifier ro.vndk.version aligné avec /vendor/default.prop et déclarer la version HIDL/AIDL fingerprint vendor dans la matrice system_ext.",
                     verificationSteps = listOf(
-                        "Comparer ro.vndk.version entre ROM Stock et GSI via comparison_signature",
+                        "Comparer ro.vndk.version entre ROM Stock et GSI via cross_rom_diff",
                         "Vérifier l'apparition de android.hardware.biometrics.fingerprint dans lshal/service list",
                     ),
                 )
@@ -537,7 +852,10 @@ class FodCausalAnalyzer {
         }
 
         if (analysis.dynamicEnrollmentTrace.enrollmentAttempted && !hbmChanged && !hbmLogTriggered) {
-            val hbmPaths = analysis.displayHbmPowerAod.hbmAndFodSysfsNodes.map { it.path }.take(3)
+            val hbmPaths = analysis.displayHbmPowerAod.hbmAndFodSysfsNodes
+                .filter { !it.path.endsWith("/fod_test") }
+                .map { it.path }
+                .take(3)
             hypotheses.add(
                 RankedHypothesis(
                     id = "HYP_HBM_BRIDGE_MISSING",
@@ -558,10 +876,10 @@ class FodCausalAnalyzer {
                     priority = "CRITICAL",
                     targetPartitionScope = "system_ext / system",
                     title = "Configurer le pont HBM / Display FOD dans SystemUI / Treble",
-                    rationale = "Sous GSI, le framework AOSP ne pilote pas les nœuds sysfs propriétaires constructeur (hbm, fod_status, dimlayer_hbm, notify_fppress) sans UdfpsDisplayMode/bridge côté system_ext.",
+                    rationale = "Sous GSI, le framework AOSP ne pilote pas les nœuds sysfs propriétaires constructeur (hbm, fod_ui, disp_param) sans UdfpsDisplayMode/bridge côté system_ext.",
                     patchType = "SYSTEM_EXT_UDFPS_HBM_BRIDGE",
                     exactTarget = hbmPaths.firstOrNull() ?: "UdfpsDisplayMode / persist.sys.phh.fod.*",
-                    proposedChange = "Relier UdfpsController/UdfpsDisplayMode (ou propriété Treble/phh dédiée) au nœud sysfs HBM identifié lors du diff Stock vs GSI, sans modifier vendor ni boot.",
+                    proposedChange = "Relier UdfpsController/UdfpsDisplayMode (ou propriété Treble/phh dédiée) au nœud sysfs HBM réel identifié, sans modifier vendor ni boot.",
                     verificationSteps = listOf(
                         "Relancer FOD Analyzer pendant un enrôlement et vérifier hbm_sysfs_timeline[].changed_from_baseline == true",
                     ),
@@ -569,17 +887,18 @@ class FodCausalAnalyzer {
             )
         }
 
-        if (avcDenials.isNotEmpty()) {
+        if (cilRules.isNotEmpty()) {
+            val criticalCil = cilRules.filter { it.isFodTeeDisplayCritical }.ifEmpty { cilRules }.take(8)
             hypotheses.add(
                 RankedHypothesis(
                     id = "HYP_SELINUX_GSI_POLICY",
                     rank = 2,
-                    confidenceScore = 0.85,
-                    title = "Blocage SELinux entre domaine system/system_ext et ressources FOD vendor",
-                    explanation = "Des refus avc: denied empêchent SystemUI ou system_server d'accéder aux services HAL ou aux nœuds sysfs HBM/tactiles.",
-                    supportingEvidence = avcDenials.take(5),
+                    confidenceScore = 0.87,
+                    title = "Blocage SELinux entre domaine system/system_ext/tee et ressources FOD vendor",
+                    explanation = "Des refus avc: denied empêchent le HAL, qseecomd (TEE) ou SystemUI d'accéder aux hwservices ou à /mnt/vendor/persist.",
+                    supportingEvidence = criticalCil.map { it.cilStatement }.take(5),
                     contradictingEvidence = emptyList(),
-                    verificationCommand = "dmesg | grep 'avc: denied' | grep -iE 'fingerprint|hbm|fod|sysfs'",
+                    verificationCommand = "dmesg | grep 'avc: denied' | grep -iE 'fingerprint|hbm|fod|tee|qseecom|IFingerprint'",
                 )
             )
             patches.add(
@@ -587,13 +906,31 @@ class FodCausalAnalyzer {
                     id = "PATCH_GSI_SEPOLICY_SYSTEM_EXT",
                     priority = "HIGH",
                     targetPartitionScope = "system_ext/etc/selinux",
-                    title = "Ajouter les règles sepolicy minimales dans system_ext (plat_sepolicy / system_ext_sepolicy)",
-                    rationale = "Autorise uniquement les permissions Binder/sysfs strictement observées dans avc_denials_matched sans affaiblir SELinux ni toucher à vendor.",
+                    title = "Ajouter ${criticalCil.size} règle(s) CIL synthétisée(s) dans system_ext_sepolicy.cil",
+                    rationale = "Autorise uniquement les permissions Binder/hwservice/persist strictement observées dans avc_cil_synthesized_rules sans affaiblir SELinux ni toucher à vendor.",
                     patchType = "SYSTEM_EXT_CIL_POLICY",
                     exactTarget = "/system_ext/etc/selinux/system_ext_sepolicy.cil",
-                    proposedChange = "Générer des règles allow ciblées à partir des lignes avc: denied extraites dans fod_system_analysis.json.",
+                    proposedChange = criticalCil.joinToString("\n") { it.cilStatement },
                     verificationSteps = listOf(
-                        "Vérifier que avc_denials_matched tombe à 0 après application du correctif system_ext",
+                        "Vérifier que avc_denials_matched tombe à 0 après ajout des règles CIL dans system_ext",
+                    ),
+                )
+            )
+        }
+
+        if (crossRomDiff != null && crossRomDiff.priorityGsiFixes.isNotEmpty()) {
+            patches.add(
+                GsiPatchRecommendation(
+                    id = "PATCH_GSI_CROSS_ROM_DIFF",
+                    priority = "CRITICAL",
+                    targetPartitionScope = "system_ext / product",
+                    title = "Aligner la configuration GSI sur la ROM fonctionnelle (${crossRomDiff.referenceRomClassification})",
+                    rationale = "Écarts exacts détectés automatiquement par comparaison avec le dump de la ROM fonctionnelle.",
+                    patchType = "CROSS_ROM_ALIGNMENT",
+                    exactTarget = "/system_ext & /product overlays/props",
+                    proposedChange = crossRomDiff.priorityGsiFixes.joinToString("\n"),
+                    verificationSteps = listOf(
+                        "Inspecter la section cross_rom_diff de fod_diagnostic_report.json pour vérifier la parité des propriétés, HAL et overlays",
                     ),
                 )
             )
@@ -606,12 +943,12 @@ class FodCausalAnalyzer {
         "STAGE_3_SYSTEMUI_OVERLAY" -> "SystemUI dispose des overlays UDFPS actifs"
         "STAGE_4_TOUCH_AND_GEOMETRY" -> "Appui tactile capturé dans la zone du capteur pendant l'enrôlement"
         "STAGE_5_ILLUMINATION_HBM_DISPLAY" -> "Activation HBM / illumination display lors de l'appui FOD"
-        "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL" -> "Challenge TEE généré et appel HAL enroll accepté sans erreur"
-        "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK" -> "Réception des callbacks onAcquired / onEnrollResult"
+        "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL" -> "Challenge TEE généré et appel HAL enroll accepté sans erreur Binder"
+        "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK" -> "Réception des callbacks de progression onEnrollResult"
         else -> "Transition nominale"
     }
 
-    private fun buildChronologicalTimeline(trace: com.example.fod.model.DynamicEnrollmentTrace): List<TimelineEvent> {
+    private fun buildChronologicalTimeline(trace: DynamicEnrollmentTrace): List<TimelineEvent> {
         val events = mutableListOf<TimelineEvent>()
         var seq = 1
 
@@ -645,16 +982,16 @@ class FodCausalAnalyzer {
                 )
             )
         }
-        trace.logcatMatchedLines.take(200).forEach { line ->
+        trace.logcatMatchedLines.take(220).forEach { line ->
             val lower = line.lowercase()
             val sev = when {
-                lower.contains("error") || lower.contains("denied") || lower.contains("failed") -> "ERROR"
+                lower.contains("error") || lower.contains("denied") || lower.contains("failed") || lower.contains("callback null") || lower.contains("ondisabled is null") -> "ERROR"
                 lower.contains("warn") -> "WARN"
                 else -> "INFO"
             }
             val stage = when {
-                lower.contains("hbm") || lower.contains("dimlayer") -> "STAGE_5_HBM"
-                lower.contains("challenge") || lower.contains("tee") -> "STAGE_6_TEE"
+                lower.contains("hbm") || lower.contains("dimlayer") || lower.contains("udfpsdisplaymode") || lower.contains("bufferqueue") -> "STAGE_5_HBM"
+                lower.contains("challenge") || lower.contains("tee") || lower.contains("callback null") -> "STAGE_6_TEE"
                 lower.contains("acquired") || lower.contains("enroll") -> "STAGE_7_CALLBACK"
                 lower.contains("udfps") -> "STAGE_3_SYSTEMUI"
                 else -> "FRAMEWORK_HAL"

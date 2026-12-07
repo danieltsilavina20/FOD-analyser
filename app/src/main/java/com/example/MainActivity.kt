@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -12,16 +13,26 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.AnalyzerPhase
 import com.example.ui.MainScreen
 import com.example.ui.MainViewModel
 import com.example.ui.theme.FodAnalyzerTheme
+import java.io.ByteArrayOutputStream
 import java.io.File
 
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MainViewModel by viewModels()
+    private val viewModel: MainViewModel by viewModels {
+        object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return MainViewModel(application) as T
+            }
+        }
+    }
 
     private var enrollLaunchedAtMs: Long = 0L
 
@@ -48,6 +59,14 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) {
         viewModel.refreshStorageStatus()
+    }
+
+    private val importReferenceLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            handleImportedReferenceUri(uri)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,6 +97,10 @@ class MainActivity : ComponentActivity() {
                     onFinishCapture = {
                         viewModel.finishCaptureAndGenerateReports(enrollmentAttempted = true)
                     },
+                    onImportReferenceRom = {
+                        importReferenceLauncher.launch(arrayOf("application/json", "*/*"))
+                    },
+                    onClearReferenceRom = viewModel::clearReferenceSystemAnalysis,
                     onReset = viewModel::resetToIdle,
                 )
             }
@@ -116,6 +139,28 @@ class MainActivity : ComponentActivity() {
             }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    private fun handleImportedReferenceUri(uri: Uri) {
+        runCatching {
+            val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            }
+            val maxBytes = 12 * 1024 * 1024
+            val text = contentResolver.openInputStream(uri)?.use { ins ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val read = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    total += read
+                }
+                out.toByteArray().toString(Charsets.UTF_8)
+            } ?: ""
+            viewModel.loadReferenceSystemAnalysis(text, displayName)
         }
     }
 

@@ -117,4 +117,11 @@ class ExampleRobolectricTest {
         composeRule.onNodeWithTag("popup_enroll_confirm_button").assertIsDisplayed().performClick()
         assertTrue(confirmed)
     }
+
+    @Test
+    fun `main activity instantiates MainViewModel cleanly`() {
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java)
+        controller.setup()
+        assertTrue(controller.get() != null)
+    }
 }

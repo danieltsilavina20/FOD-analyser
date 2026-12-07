@@ -12,6 +12,9 @@ data class FodDiagnosticReport(
     @Json(name = "causal_pipeline_stages") val causalPipelineStages: List<CausalStageResult>,
     @Json(name = "first_breakpoint") val firstBreakpoint: FirstBreakpointAnalysis,
     @Json(name = "chronological_timeline") val chronologicalTimeline: List<TimelineEvent>,
+    @Json(name = "finger_down_causal_trace") val fingerDownCausalTrace: FingerDownCausalTrace? = null,
+    @Json(name = "avc_cil_synthesized_rules") val avcCilSynthesizedRules: List<SynthesizedCilRule> = emptyList(),
+    @Json(name = "cross_rom_diff") val crossRomDiff: CrossRomComparisonResult? = null,
     @Json(name = "verified_facts") val verifiedFacts: List<VerifiedFact>,
     @Json(name = "inaccessible_information") val inaccessibleInformation: List<InaccessibleItem>,
     @Json(name = "anomalies_and_dependencies") val anomaliesAndDependencies: List<ComponentAnomaly>,
@@ -20,9 +23,71 @@ data class FodDiagnosticReport(
     @Json(name = "comparison_signature") val comparisonSignature: ComparisonSignature,
 ) {
     companion object {
-        const val SCHEMA_VERSION = "1.0.0"
+        const val SCHEMA_VERSION = "1.1.0"
     }
 }
+
+@JsonClass(generateAdapter = true)
+data class FingerDownCausalTrace(
+    @Json(name = "touch_window_detected") val touchWindowDetected: Boolean,
+    @Json(name = "first_down_timestamp_sec") val firstDownTimestampSec: String?,
+    @Json(name = "first_up_timestamp_sec") val firstUpTimestampSec: String?,
+    @Json(name = "touch_duration_ms") val touchDurationMs: Long?,
+    @Json(name = "correlated_events") val correlatedEvents: List<CorrelatedTouchEvent>,
+    @Json(name = "hbm_sysfs_transition_detected") val hbmSysfsTransitionDetected: Boolean,
+    @Json(name = "callback_null_errors_detected") val callbackNullErrorsDetected: Boolean,
+    @Json(name = "hal_enroll_progress_detected") val halEnrollProgressDetected: Boolean,
+    @Json(name = "verdict") val verdict: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class CorrelatedTouchEvent(
+    @Json(name = "relative_to_touch_ms") val relativeToTouchMs: Long?,
+    @Json(name = "layer") val layer: String,
+    @Json(name = "source") val source: String,
+    @Json(name = "process_name") val processName: String?,
+    @Json(name = "summary") val summary: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class SynthesizedCilRule(
+    @Json(name = "cil_statement") val cilStatement: String,
+    @Json(name = "scontext") val scontext: String,
+    @Json(name = "tcontext") val tcontext: String,
+    @Json(name = "tclass") val tclass: String,
+    @Json(name = "permissions") val permissions: List<String>,
+    @Json(name = "is_fod_tee_display_critical") val isFodTeeDisplayCritical: Boolean,
+    @Json(name = "occurrence_count") val occurrenceCount: Int,
+    @Json(name = "sample_target_names") val sampleTargetNames: List<String>,
+    @Json(name = "sample_raw_avc") val sampleRawAvc: String,
+)
+
+@JsonClass(generateAdapter = true)
+data class CrossRomComparisonResult(
+    @Json(name = "reference_rom_fingerprint") val referenceRomFingerprint: String,
+    @Json(name = "reference_android_release") val referenceAndroidRelease: String,
+    @Json(name = "reference_rom_classification") val referenceRomClassification: String,
+    @Json(name = "missing_in_current_properties") val missingInCurrentProperties: Map<String, String>,
+    @Json(name = "changed_properties") val changedProperties: List<PropertyDiffEntry>,
+    @Json(name = "missing_hal_interfaces") val missingHalInterfaces: List<String>,
+    @Json(name = "extra_or_conflicting_hal_interfaces") val extraOrConflictingHalInterfaces: List<String>,
+    @Json(name = "missing_aidl_services") val missingAidlServices: List<String>,
+    @Json(name = "missing_packages") val missingPackages: List<String>,
+    @Json(name = "missing_active_overlays") val missingActiveOverlays: List<String>,
+    @Json(name = "extra_active_overlays") val extraActiveOverlays: List<String>,
+    @Json(name = "hbm_sysfs_differences") val hbmSysfsDifferences: List<String>,
+    @Json(name = "udfps_geometry_differences") val udfpsGeometryDifferences: List<String>,
+    @Json(name = "init_service_differences") val initServiceDifferences: List<String>,
+    @Json(name = "selinux_label_differences") val selinuxLabelDifferences: List<String>,
+    @Json(name = "priority_gsi_fixes") val priorityGsiFixes: List<String>,
+)
+
+@JsonClass(generateAdapter = true)
+data class PropertyDiffEntry(
+    @Json(name = "key") val key: String,
+    @Json(name = "reference_value") val referenceValue: String,
+    @Json(name = "current_value") val currentValue: String,
+)
 
 enum class EpistemicStatus {
     VERIFIED_FACT,

@@ -39,7 +39,14 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+import com.example.fod.analyzer.CrossRomDiffEngine
+import com.example.fod.analyzer.SelinuxCilSynthesizer
+import com.example.fod.collector.DynamicEnrollmentTracer
+import com.example.fod.model.PropTargetCheck
+import com.example.fod.model.ProprietaryExtensionAudit
+
 class FodDiagnosticEngineTest {
+
 
     @Test
     fun `elf parser extracts DT_NEEDED and SONAME from synthetic ELF64`() {
@@ -101,9 +108,9 @@ class FodDiagnosticEngineTest {
         val exporter = JsonReportExporter(FakeRunner())
         val analysisJson = exporter.serializeSystemAnalysis(analysis)
         val reportJson = exporter.serializeDiagnosticReport(report)
-        assertTrue(analysisJson.contains("\"schema_version\": \"1.0.0\""))
+        assertTrue(analysisJson.contains("\"schema_version\": \"1.1.0\""))
         assertTrue(analysisJson.contains("\"document_type\": \"fod_system_analysis\""))
-        assertTrue(reportJson.contains("\"schema_version\": \"1.0.0\""))
+        assertTrue(reportJson.contains("\"schema_version\": \"1.1.0\""))
         assertTrue(reportJson.contains("\"document_type\": \"fod_diagnostic_report\""))
     }
 
@@ -145,6 +152,150 @@ class FodDiagnosticEngineTest {
         assertTrue(strings.sysfsAndDevPaths.contains("/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui"))
         assertTrue(strings.propertyKeys.contains("persist.vendor.fingerprint.type"))
         assertTrue(strings.fodHbmSymbols.contains("notifyFingerDown"))
+    }
+
+    @Test
+    fun `sysfs error detector rejects fod_test IO error and prevents false HBM transition`() {
+        assertTrue(StaticSystemCollector.isSysfsErrorOutput("head: /sys/devices/virtual/touch/tp_dev/fod_test: I/O error"))
+        assertFalse(StaticSystemCollector.isSysfsErrorOutput("0"))
+
+        val parsed = DynamicEnrollmentTracer.parseSysfsTimeline(
+            raw = "1000|/sys/devices/virtual/touch/tp_dev/fod_test=\n1000|/sys/class/drm/card0-DSI-1/hbm=0",
+            baselines = mapOf(
+                "/sys/devices/virtual/touch/tp_dev/fod_test" to "head: /sys/devices/virtual/touch/tp_dev/fod_test: I/O error",
+                "/sys/class/drm/card0-DSI-1/hbm" to "0",
+            ),
+            captureStartMs = 900L,
+        )
+        assertTrue(parsed.none { it.changedFromBaseline })
+    }
+
+    @Test
+    fun `causal analyzer rejects false Stage 5 6 7 pass on real GSI callback null and onAcquired only failure`() {
+        val gsiBroken = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = listOf(
+                TouchEventSample("100.100", "/dev/input/event2", "EV_KEY", "BTN_TOUCH", "DOWN", "BTN_TOUCH DOWN"),
+                TouchEventSample("100.450", "/dev/input/event2", "EV_KEY", "BTN_TOUCH", "UP", "BTN_TOUCH UP"),
+            ),
+            hbmChanged = false,
+            enrollCallbacks = listOf(
+                "1765000000.120  2996  2996 W UdfpsDisplayMode: disable | onDisabled is null",
+                "1765000000.220  2075  2075 D GF_HAL  : onAcquired(7, 22)",
+            ),
+        ).let { base ->
+            base.copy(
+                proprietaryExtensionAudit = ProprietaryExtensionAudit(
+                    propTargetPathChecks = listOf(
+                        PropTargetCheck("persist.sys.hbmservice_file", "/sys/class/backlight/panel0-backlight/hbm_mode", false, false, "ENOENT_missing_target"),
+                    ),
+                ),
+                dynamicEnrollmentTrace = base.dynamicEnrollmentTrace.copy(
+                    logcatMatchedLines = listOf(
+                        "1765000000.100  6369  6369 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                        "1765000000.120  2996  2996 W UdfpsDisplayMode: disable | onDisabled is null",
+                        "1765000000.150  2996  2996 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
+                        "1765000000.220  2075  2075 D GF_HAL  : onAcquired(7, 22)",
+                    ),
+                    errorCallbacks = listOf(
+                        "1765000000.100  6369  6369 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                    ),
+                    binderErrorBreakdown = listOf(
+                        "1765000000.100  6369  6369 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                    ),
+                    challengeEvents = listOf("generateChallenge"),
+                    resolvedPids = mapOf("6369" to "com.android.settings", "2996" to "com.android.systemui"),
+                ),
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(gsiBroken)
+        val stage5 = report.causalPipelineStages.first { it.stageId == "STAGE_5_ILLUMINATION_HBM_DISPLAY" }
+        val stage6 = report.causalPipelineStages.first { it.stageId == "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL" }
+        val stage7 = report.causalPipelineStages.first { it.stageId == "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK" }
+        assertEquals("FAIL", stage5.status)
+        assertEquals("FAIL", stage6.status)
+        assertEquals("FAIL", stage7.status)
+        assertEquals("FAILED_WITH_CALLBACK_ERROR", report.executiveSummary.enrollmentOutcome)
+        assertTrue(report.hypothesesRanked.any { it.id == "HYP_WRONG_HBM_PROP_PATH" })
+        assertTrue(report.hypothesesRanked.any { it.id == "HYP_UDFPS_CALLBACK_NULL" })
+        assertEquals(350L, report.fingerDownCausalTrace?.touchDurationMs)
+        assertTrue(report.fingerDownCausalTrace?.callbackNullErrorsDetected == true)
+    }
+
+    @Test
+    fun `selinux cil synthesizer aggregates denials into valid CIL allow statements`() {
+        val avc1 = "[dmesg] type=1400 audit(0.0:1): avc: denied { search } for comm=\"qseecomd\" name=\"persist\" dev=\"dm-6\" scontext=u:r:tee:s0 tcontext=u:object_r:unlabeled:s0 tclass=dir permissive=0"
+        val avc2 = "[logcat] type=1400 audit(0.0:2): avc: denied { find } for pid=2075 comm=\"hw@1.0\" interface=com.fingerprints.extension::IFingerprintOptical scontext=u:r:hal_fingerprint_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0"
+        val p1 = com.example.fod.collector.DeepFodExtensionCollector.parseAvcDenialLine(avc1)!!
+        val p2 = com.example.fod.collector.DeepFodExtensionCollector.parseAvcDenialLine(avc2)!!
+
+        val rules = SelinuxCilSynthesizer.synthesizeFromParsed(listOf(p1, p2))
+        assertEquals(2, rules.size)
+        assertTrue(rules.any { it.cilStatement == "(allow tee unlabeled (dir (search)))" && it.isFodTeeDisplayCritical })
+        assertTrue(rules.any { it.cilStatement == "(allow hal_fingerprint_default default_android_hwservice (hwservice_manager (find)))" && it.isFodTeeDisplayCritical })
+    }
+
+    @Test
+    fun `cross rom diff parses legacy 1_0_0 json and detects property and HAL divergences`() {
+        val legacyRefJson = JsonReportExporter(FakeRunner())
+            .serializeSystemAnalysis(baseAnalysis(emptyList(), emptyList(), hbmChanged = true, enrollCallbacks = emptyList()))
+            .replace("\"1.1.0\"", "\"1.0.0\"")
+        val parsedRef = CrossRomDiffEngine.parseReferenceAnalysis(legacyRefJson)
+        assertTrue(parsedRef != null)
+
+        val currentGsi = baseAnalysis(emptyList(), emptyList(), hbmChanged = false, enrollCallbacks = emptyList()).copy(
+            systemProperties = SystemPropertiesInventory(
+                biometricProps = emptyMap(),
+                fingerprintProps = mapOf("ro.hardware.fingerprint" to "goodix"),
+                fodUdfpsProps = mapOf(
+                    "persist.sys.phh.fod.xiaomi" to "true",
+                    "persist.sys.hbmservice_file" to "/sys/class/backlight/panel0-backlight/hbm_mode",
+                ),
+                displayHbmProps = emptyMap(),
+                aodDozeProps = emptyMap(),
+                vendorTrebleProps = mapOf("ro.vndk.version" to "33"),
+                teeProps = emptyMap(),
+                matchedRawCount = 4,
+            ),
+            halVintfBinder = HalVintfAndBinderInventory(
+                hidlInterfaces = listOf(
+                    HalInterfaceEntry("vendor.oplus.hardware.biometrics.fingerprint@2.1::IBiometricsFingerprint/default", "hwbinder", "alive", "900", "alive"),
+                ),
+                aidlServices = emptyList(),
+                vintfFiles = emptyList(),
+                biometricAndDisplayProcesses = emptyList(),
+                binderServiceListMatched = emptyList(),
+            ),
+            proprietaryExtensionAudit = ProprietaryExtensionAudit(
+                propTargetPathChecks = listOf(
+                    PropTargetCheck("persist.sys.hbmservice_file", "/sys/class/backlight/panel0-backlight/hbm_mode", false, false, "ENOENT_missing_target"),
+                ),
+            ),
+        )
+
+        val diff = CrossRomDiffEngine.compare(parsedRef!!, currentGsi)
+        assertTrue(diff.missingHalInterfaces.contains("android.hardware.biometrics.fingerprint@2.1::IBiometricsFingerprint/default"))
+        assertTrue(diff.extraOrConflictingHalInterfaces.any { it.contains("oplus") })
+        assertTrue(diff.priorityGsiFixes.any { it.contains("persist.sys.hbmservice_file") })
+    }
+
+    @Test
+    fun `dynamic tracer filters magisk and fodanalyzer self noise and resolves PIDs`() {
+        val rawLog = """
+            1765000000.100  1234  1234 W NotificationService: Package com.topjohnwu.magisk is above allowed toast quota
+            1765000000.200  9999  9999 D FodAnalyzer: fingerprint self log
+            1765000000.300  6369  6369 E FingerprintCallback: sendUdfpsPointerDown, callback null
+        """.trimIndent()
+        val filtered = DynamicEnrollmentTracer.parseFilteredLogcat(rawLog)
+        assertEquals(1, filtered.size)
+        assertTrue(filtered[0].contains("FingerprintCallback"))
+
+        val resolved = DynamicEnrollmentTracer.resolvePidsFromSnapshot(
+            psRaw = "PID UID NAME ARGS\n6369 1000 com.android.settings com.android.settings",
+            logLines = filtered,
+        )
+        assertEquals("com.android.settings", resolved["6369"])
     }
 
     private fun baseAnalysis(

@@ -41,12 +41,15 @@ data class StaticAuditSnapshot(
     val hbmBaselines: Map<String, String>,
     val dmesgBaseline: String,
     val collectorLog: List<CollectorExecutionEntry>,
+    val proprietaryExtensionAudit: com.example.fod.model.ProprietaryExtensionAudit? = null,
+    val teeDetailedAudit: com.example.fod.model.TeeDetailedAudit? = null,
 )
 
 class StaticSystemCollector(
     private val context: Context,
     private val runner: CommandRunner,
     private val elfAndVintfCollector: ElfAndVintfCollector,
+    private val deepCollector: DeepFodExtensionCollector = DeepFodExtensionCollector(),
 ) {
     suspend fun collectAll(
         rootCheck: RootCheckResult,
@@ -55,7 +58,7 @@ class StaticSystemCollector(
         val log = mutableListOf<CollectorExecutionEntry>()
         val startMs = System.currentTimeMillis()
 
-        onProgress("Lecture des propriétés système & détection GSI…", 0.12f)
+        onProgress("Lecture des propriétés système & détection GSI…", 0.10f)
         val propsResult = runTracked(log, "getprop_all", "getprop") {
             runner.execRoot("getprop", 8_000L)
         }
@@ -63,23 +66,48 @@ class StaticSystemCollector(
         val metadata = buildMetadata(rootCheck, allProps, startMs)
         val propInventory = categorizeProperties(allProps)
 
-        onProgress("Analyse UDFPS, BiometricService & FingerprintService…", 0.28f)
+        onProgress("Analyse UDFPS, BiometricService & FingerprintService…", 0.24f)
         val udfpsConfig = collectUdfpsAndSensor(log, allProps)
 
-        onProgress("Inspection HAL HIDL/AIDL, VINTF & Binder…", 0.44f)
+        onProgress("Inspection HAL HIDL/AIDL, VINTF & Binder…", 0.38f)
         val halVintf = collectHalVintfAndBinder(log)
 
-        onProgress("Audit binaire ELF & dépendances constructeur…", 0.62f)
+        onProgress("Audit binaire ELF & dépendances constructeur…", 0.52f)
         val elfAudit = elfAndVintfCollector.collectNativeBinariesAndElf(runner, log)
 
-        onProgress("Analyse APK, overlays RRO, XML & init.rc…", 0.76f)
+        onProgress("Analyse APK, overlays RRO, XML & init.rc…", 0.65f)
         val pkgOverlaysInit = collectPackagesOverlaysAndInit(log)
 
-        onProgress("Inspection SELinux, permissions & nœuds dev/sysfs…", 0.88f)
-        val selinuxPerms = elfAndVintfCollector.collectSelinuxAndPermissions(runner, log)
+        onProgress("Audit extensions propriétaires & RRO FOD…", 0.75f)
+        val proprietaryExtAudit = deepCollector.collectProprietaryExtensions(
+            runner = runner,
+            log = log,
+            allProps = allProps,
+            packages = pkgOverlaysInit.biometricRelatedPackages,
+            overlayLines = pkgOverlaysInit.overlayListMatched,
+            halInterfaces = halVintf.hidlInterfaces.map { it.interfaceName },
+            aidlServices = halVintf.aidlServices.map { it.serviceName },
+        )
 
-        onProgress("Cartographie Display HAL, HBM, Power, AOD & Doze…", 0.96f)
-        val (displayHbm, hbmPaths, hbmBaselines) = collectDisplayHbmPowerAod(log)
+        onProgress("Inspection SELinux, TEE & /mnt/vendor/persist…", 0.85f)
+        val selinuxPerms = elfAndVintfCollector.collectSelinuxAndPermissions(runner, log)
+        val teeAudit = deepCollector.collectTeeDetailedAudit(
+            runner = runner,
+            log = log,
+            allProcesses = halVintf.biometricAndDisplayProcesses,
+        )
+
+        onProgress("Cartographie Display HAL, HBM, Power, AOD & Doze…", 0.95f)
+        val extraSysfsFromPropsAndElf = buildList {
+            allProps.entries.filter { (k, v) ->
+                val kl = k.lowercase()
+                v.trim().startsWith("/sys/") && (kl.contains("hbm") || kl.contains("fod") || kl.contains("udfps") || kl.contains("backlight"))
+            }.forEach { add(it.value.trim()) }
+            elfAudit.vendorFodBinaryStrings.flatMap { it.sysfsAndDevPaths }
+                .filter { it.startsWith("/sys/") }
+                .forEach { add(it) }
+        }.distinct()
+        val (displayHbm, hbmPaths, hbmBaselines) = collectDisplayHbmPowerAod(log, extraSysfsFromPropsAndElf)
 
         val dmesgPre = runTracked(log, "dmesg_baseline", "dmesg -T || dmesg") {
             runner.execRoot("dmesg -T 2>/dev/null | tail -n 300 || dmesg 2>/dev/null | tail -n 300", 6_000L)
@@ -99,6 +127,8 @@ class StaticSystemCollector(
             hbmBaselines = hbmBaselines,
             dmesgBaseline = dmesgPre.stdout,
             collectorLog = log,
+            proprietaryExtensionAudit = proprietaryExtAudit,
+            teeDetailedAudit = teeAudit,
         )
     }
 
@@ -404,9 +434,12 @@ class StaticSystemCollector(
         val halProcesses = processes.filter { proc ->
             val p = proc.processName.lowercase()
             proc.pid.all(Char::isDigit) && proc.pid.isNotBlank() &&
+                !p.contains("fodanalyzer") &&
                 (p.contains("fingerprint") || p.contains("biometrics") || p.contains("goodix") ||
-                    p.contains("fpc") || p.contains("silead") || p.contains("egis") || p.contains("qfp") || p.contains("fod"))
-        }.take(4)
+                    p.contains("fpc") || p.contains("silead") || p.contains("egis") ||
+                    p.contains("qfp") || p.contains("qseecomd") || p.contains("systemui") ||
+                    p.contains("surfaceflinger"))
+        }.distinctBy { it.pid }.take(6)
 
         val halRuntimeDetails = collectHalProcessRuntimeDetails(log, halProcesses)
 
@@ -510,10 +543,10 @@ class StaticSystemCollector(
             }
             .take(120)
 
-        val xmlFind = runTracked(log, "find_fod_xml", "find /vendor/etc /odm/etc /system_ext/etc /system/etc /product/etc -name '*.xml'") {
+        val xmlFind = runTracked(log, "find_fod_xml", "grep -rilE 'udfps|fod|fingerprint|biometrics' in targeted /etc/ subdirs") {
             runner.execRoot(
-                "find /vendor/etc /odm/etc /system_ext/etc /product/etc /system/etc -type f -name '*.xml' 2>/dev/null | xargs grep -ilE 'udfps|fod|fingerprint|biometrics' 2>/dev/null | head -n 18 || true",
-                8_000L,
+                "find /vendor/etc/permissions /vendor/etc/vintf /vendor/etc/display /vendor/etc/fingerprint /odm/etc /system_ext/etc/permissions /system_ext/etc/vintf /product/etc/permissions /system/etc/permissions /system/etc/vintf /system/etc/sysconfig -type f -name '*.xml' 2>/dev/null | xargs grep -ilE 'udfps|fod|fingerprint|biometrics' 2>/dev/null | head -n 22 || true",
+                7_000L,
             )
         }
         val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 18)
@@ -595,6 +628,7 @@ class StaticSystemCollector(
 
     private suspend fun collectDisplayHbmPowerAod(
         log: MutableList<CollectorExecutionEntry>,
+        extraSysfsFromPropsAndElf: List<String> = emptyList(),
     ): Triple<DisplayHbmPowerAndAodInventory, List<String>, Map<String, String>> {
         var resolution = "unknown"
         var densityDpi = 0
@@ -611,23 +645,26 @@ class StaticSystemCollector(
             refreshRate = display?.refreshRate ?: 60f
         }
 
-        val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find /sys -maxdepth 5 matching hbm/fod/lhbm/dimlayer/notify_fppress") {
+        val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find -L /sys matching hbm/fod/lhbm/dimlayer/notify_fppress") {
             runner.execRoot(
-                "find /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' \\) 2>/dev/null | head -n 40 || true",
+                "find -L /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' -o -iname 'disp_param' \\) 2>/dev/null | head -n 45 || true",
                 8_000L,
             )
         }
-        val hbmPaths = findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct().take(30)
+        val hbmPaths = (findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() } + extraSysfsFromPropsAndElf)
+            .distinct()
+            .take(36)
         val hbmNodes = batchReadSysfs(hbmPaths)
         val hbmBaselines = linkedMapOf<String, String>()
         for (snap in hbmNodes) {
-            if (snap.readable && snap.value != null) {
+            // Do not monitor write-only or test nodes that return I/O error or have *_test names if unreadable
+            if (snap.readable && snap.value != null && !snap.path.endsWith("/fod_test")) {
                 hbmBaselines[snap.path] = snap.value
             }
         }
 
-        val findBacklight = runTracked(log, "find_backlight_sysfs", "find /sys/class/backlight -maxdepth 3") {
-            runner.execRoot("find /sys/class/backlight -maxdepth 3 \\( -name 'brightness' -o -name 'max_brightness' -o -name 'actual_brightness' \\) 2>/dev/null | head -n 15 || true", 5_000L)
+        val findBacklight = runTracked(log, "find_backlight_sysfs", "find -L /sys/class/backlight -maxdepth 3") {
+            runner.execRoot("find -L /sys/class/backlight -maxdepth 3 \\( -name 'brightness' -o -name 'max_brightness' -o -name 'actual_brightness' \\) 2>/dev/null | head -n 15 || true", 5_000L)
         }
         val backlightPaths = findBacklight.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
         val backlightNodes = batchReadSysfs(backlightPaths)
@@ -637,11 +674,18 @@ class StaticSystemCollector(
             }
         }
 
-        val findDrm = runTracked(log, "find_drm_sysfs", "find /sys/class/drm -maxdepth 3") {
-            runner.execRoot("find /sys/class/drm -maxdepth 3 \\( -name 'status' -o -name 'enabled' -o -iname '*hbm*' -o -iname '*aod*' \\) 2>/dev/null | head -n 15 || true", 5_000L)
+        val findDrm = runTracked(log, "find_drm_sysfs", "find -L /sys/class/drm -maxdepth 3") {
+            runner.execRoot("find -L /sys/class/drm -maxdepth 3 \\( -name 'status' -o -name 'enabled' -o -name 'disp_param' -o -iname '*hbm*' -o -iname '*aod*' -o -iname '*fod*' \\) 2>/dev/null | head -n 20 || true", 5_000L)
         }
         val drmPaths = findDrm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
         val drmNodes = batchReadSysfs(drmPaths)
+        for (snap in drmNodes) {
+            if (snap.readable && snap.value != null && (snap.path.contains("hbm", true) || snap.path.contains("fod", true) || snap.path.endsWith("disp_param"))) {
+                hbmBaselines[snap.path] = snap.value
+            }
+        }
+
+        val probedPropTargets = batchReadSysfs(extraSysfsFromPropsAndElf.take(12))
 
         val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' | grep -viE 'pi_pixel_device_cache' || true"
         val aodRes = runTracked(log, "settings_aod_doze", aodCmd) { runner.execRoot(aodCmd, 5_000L) }
@@ -665,7 +709,7 @@ class StaticSystemCollector(
             runner.execRoot("dumpsys power 2>/dev/null | grep -iE 'doze|wakefulness|dream|aod|screen|brightness' | head -n 100 || true", 6_000L)
         }
 
-        val monitoredPaths = (hbmBaselines.keys + backlightNodes.filter { it.path.endsWith("/brightness") }.map { it.path }).distinct()
+        val monitoredPaths = (hbmBaselines.keys + backlightNodes.filter { it.readable && it.path.endsWith("/brightness") }.map { it.path }).distinct()
 
         return Triple(
             DisplayHbmPowerAndAodInventory(
@@ -679,6 +723,7 @@ class StaticSystemCollector(
                 dumpsysDisplayExcerpt = dumpsysDisplay.stdout.take(14_000),
                 dumpsysSurfaceFlingerExcerpt = dumpsysSf.stdout.take(10_000),
                 dumpsysPowerExcerpt = dumpsysPower.stdout.take(10_000),
+                probedPropSysfsTargets = probedPropTargets,
             ),
             monitoredPaths,
             hbmBaselines,
@@ -693,9 +738,18 @@ class StaticSystemCollector(
                 val q = SuCommandRunner.shellQuote(p)
                 """
                 ls_out=$(ls -ldZ $q 2>/dev/null | tr '\n' ' ')
-                if [ -f $q ] || [ -r $q ]; then
+                if [ -d $q ]; then
+                  echo "SYSFS_ROW|$p|${'$'}ls_out|__IS_DIRECTORY__"
+                elif [ -f $q ] || [ -r $q ]; then
                   val_out=$(head -c 256 $q 2>&1 | tr '\n' ' ')
-                  echo "SYSFS_ROW|$p|${'$'}ls_out|${'$'}val_out"
+                  rc=$?
+                  if [ ${'$'}rc -ne 0 ]; then
+                    echo "SYSFS_ROW|$p|${'$'}ls_out|__READ_ERR__:${'$'}val_out"
+                  else
+                    echo "SYSFS_ROW|$p|${'$'}ls_out|${'$'}val_out"
+                  fi
+                elif [ ! -e $q ]; then
+                  echo "SYSFS_ROW|$p|${'$'}ls_out|__NOT_FOUND__"
                 else
                   echo "SYSFS_ROW|$p|${'$'}ls_out|__NOT_READABLE__"
                 fi
@@ -712,14 +766,14 @@ class StaticSystemCollector(
                 val perms = lsParts.firstOrNull()?.takeIf { it.isNotBlank() }
                 val label = lsParts.firstOrNull { it.contains("u:") }
                 val rawVal = parts[3].trim()
-                val unreadable = rawVal == "__NOT_READABLE__" || rawVal.contains("Permission denied", true) || rawVal.contains("Is a directory", true)
+                val unreadable = isSysfsErrorOutput(rawVal)
                 parsedMap[p] = SysfsNodeSnapshot(
                     path = p,
                     readable = !unreadable,
                     value = if (!unreadable) rawVal.take(300) else null,
                     permissions = perms,
                     selinuxLabel = label,
-                    error = if (unreadable) rawVal.ifBlank { "non lisible" } else null,
+                    error = if (unreadable) rawVal.removePrefix("__READ_ERR__:").ifBlank { "non lisible" } else null,
                 )
             }
             for (p in chunk) {
@@ -872,6 +926,24 @@ class StaticSystemCollector(
                 }
             }
             return result
+        }
+
+        fun isSysfsErrorOutput(rawVal: String): Boolean {
+            if (rawVal.isBlank()) return true
+            val l = rawVal.lowercase()
+            return rawVal.startsWith("__READ_ERR__:") ||
+                rawVal == "__NOT_READABLE__" ||
+                rawVal == "__IS_DIRECTORY__" ||
+                rawVal == "__NOT_FOUND__" ||
+                l.contains("i/o error") ||
+                l.contains("input/output error") ||
+                l.contains("permission denied") ||
+                l.contains("no such device") ||
+                l.contains("no such file") ||
+                l.contains("invalid argument") ||
+                l.contains("is a directory") ||
+                l.startsWith("head:") ||
+                l.startsWith("cat:")
         }
 
         fun detectPartition(path: String): String = when {

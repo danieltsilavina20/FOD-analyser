@@ -6,40 +6,23 @@ import com.example.fod.model.TouchEventSample
 import com.example.fod.root.CommandRunner
 import com.example.fod.root.LiveCaptureHandle
 import com.example.fod.root.SuCommandRunner
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import java.io.File
 
 class DynamicEnrollmentTracer(
     private val runner: CommandRunner,
 ) {
     private var captureHandle: LiveCaptureHandle? = null
-    private var pollerJob: Job? = null
-    private val sysfsSamples = mutableListOf<SysfsTimelineSample>()
     private var captureStartMs: Long = 0L
     private var captureStartIso: String = ""
     private var preEnrollDumpsys: String = ""
     private var inputDevicesRaw: String = ""
     private var launchMethod: String = "NONE"
     private var launchSuccess: Boolean = false
-    private var duringDisplayDump: String = ""
-    private var duringSurfaceFlingerDump: String = ""
-    private var bestSfScore: Int = -1
 
     suspend fun startCapture(
-        scope: CoroutineScope,
         snapshot: StaticAuditSnapshot,
         captureDir: File,
     ): Boolean {
-        sysfsSamples.clear()
-        duringDisplayDump = ""
-        duringSurfaceFlingerDump = ""
-        bestSfScore = -1
         captureStartMs = System.currentTimeMillis()
         captureStartIso = SuCommandRunner.isoNow()
 
@@ -47,80 +30,15 @@ class DynamicEnrollmentTracer(
         inputDevicesRaw = runner.execRoot("cat /proc/bus/input/devices 2>/dev/null || getevent -p 2>/dev/null", 5_000L)
             .stdout.take(16_000)
 
-        captureHandle = runner.startLiveCapture(captureDir)
-        val monitoredNodes = snapshot.discoveredHbmNodePaths.take(12)
-        if (captureHandle != null) {
-            val batchCmd = if (monitoredNodes.isNotEmpty()) {
-                monitoredNodes.joinToString("; ") { path ->
-                    val q = SuCommandRunner.shellQuote(path)
-                    "echo \"$path=\$(cat $q 2>/dev/null | tr '\\n' ' ')\""
-                }
-            } else null
-            pollerJob = scope.launch(Dispatchers.IO) {
-                var tick = 0
-                while (isActive) {
-                    try {
-                        var hbmChangedThisTick = false
-                        if (batchCmd != null) {
-                            val res = runner.execRoot(batchCmd, 2_000L)
-                            val offsetMs = System.currentTimeMillis() - captureStartMs
-                            if (res.isSuccess) {
-                                for (line in res.stdout.lines()) {
-                                    val idx = line.indexOf('=')
-                                    if (idx > 0) {
-                                        val p = line.substring(0, idx).trim()
-                                        val v = line.substring(idx + 1).trim()
-                                        val base = snapshot.hbmBaselines[p]
-                                        val changed = base != null && base != v
-                                        if (changed) hbmChangedThisTick = true
-                                        synchronized(sysfsSamples) {
-                                            if (sysfsSamples.size < 600 && (changed || sysfsSamples.none { it.path == p })) {
-                                                sysfsSamples.add(
-                                                    SysfsTimelineSample(
-                                                        offsetMs = offsetMs,
-                                                        path = p,
-                                                        value = v,
-                                                        changedFromBaseline = changed,
-                                                    )
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Periodically sample SurfaceFlinger & Display during active enrollment (~every 2.2s or immediately on HBM transition)
-                        if (hbmChangedThisTick || tick == 10 || (tick > 10 && tick % 12 == 0)) {
-                            val sfRes = runner.execRoot(
-                                "dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'udfps|fod|hbm|lhbm|dim|alpha|brightness|display|layer' | head -n 90 || true",
-                                2_500L,
-                            )
-                            val dispRes = runner.execRoot(
-                                "dumpsys display 2>/dev/null | grep -iE 'hbm|hdr|brightness|color|state|udfps|fod' | head -n 60 || true",
-                                2_000L,
-                            )
-                            val sfOut = sfRes.stdout.trim()
-                            val score = sfOut.lines().count { l ->
-                                val ll = l.lowercase()
-                                ll.contains("udfps") || ll.contains("fod") || ll.contains("hbm") || ll.contains("dim")
-                            } + if (hbmChangedThisTick) 10 else 0
-                            if (sfOut.isNotBlank() && score >= bestSfScore) {
-                                bestSfScore = score
-                                duringSurfaceFlingerDump = sfOut.take(10_000)
-                                duringDisplayDump = dispRes.stdout.trim().take(8_000)
-                            }
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        // Never crash background capture if a sysfs node disappears
-                    }
-                    tick++
-                    delay(220L)
-                }
-            }
+        runCatching {
+            captureDir.mkdirs()
+            val monitoredNodes = snapshot.discoveredHbmNodePaths
+                .filter { !it.endsWith("/fod_test") }
+                .take(16)
+            File(captureDir, "live_sysfs_targets.txt").writeText(monitoredNodes.joinToString("\n"))
         }
+
+        captureHandle = runner.startLiveCapture(captureDir)
         return captureHandle != null
     }
 
@@ -133,9 +51,6 @@ class DynamicEnrollmentTracer(
         snapshot: StaticAuditSnapshot,
         enrollmentAttempted: Boolean,
     ): DynamicEnrollmentTrace {
-        pollerJob?.cancel()
-        pollerJob = null
-
         val rawOutput = captureHandle?.stopAndCollect()
         captureHandle = null
         val endIso = SuCommandRunner.isoNow()
@@ -145,23 +60,66 @@ class DynamicEnrollmentTracer(
         val logcatLines = parseFilteredLogcat(rawOutput?.logcatRaw.orEmpty())
         val touchSamples = parseTouchEvents(rawOutput?.geteventRaw.orEmpty())
         val dmesgDelta = computeDmesgDelta(snapshot.dmesgBaseline, rawOutput?.dmesgPostRaw.orEmpty())
+        val hbmTimeline = parseSysfsTimeline(
+            raw = rawOutput?.sysfsTimelineRaw.orEmpty(),
+            baselines = snapshot.hbmBaselines,
+            captureStartMs = captureStartMs,
+        )
+        val (duringSf, duringDisp) = selectBestSfAndDisplaySnapshot(rawOutput?.surfaceFlingerSnapshotsRaw.orEmpty())
 
         val challengeEvents = logcatLines.filter { l ->
             val ll = l.lowercase()
-            ll.contains("challenge") || ll.contains("generatechallenge") || ll.contains("hat") || ll.contains("tee")
-        }.take(60)
+            ll.contains("challenge") || ll.contains("generatechallenge") || ll.contains("hat") || ll.contains("preenroll") || ll.contains("qsee")
+        }.take(80)
 
         val enrollCallbacks = logcatLines.filter { l ->
             val ll = l.lowercase()
-            ll.contains("onenroll") || ll.contains("onacquired") || ll.contains("enroll") || ll.contains("udfps") || ll.contains("hbm") || ll.contains("fingerdown") || ll.contains("fingerup")
-        }.take(120)
+            ll.contains("onenroll") || ll.contains("onacquired") || ll.contains("enroll") ||
+                ll.contains("udfps") || ll.contains("hbm") || ll.contains("fingerdown") ||
+                ll.contains("fingerup") || ll.contains("fingerprintcallback") || ll.contains("gf_hal")
+        }.take(140)
 
         val errorCallbacks = logcatLines.filter { l ->
             val ll = l.lowercase()
-            ll.contains("onerror") || ll.contains("error") || ll.contains("failed") || ll.contains("exception") || ll.contains("denied") || ll.contains("timeout") || ll.contains("unable to")
-        }.take(120)
+            !isSelfNoise(ll) && (
+                ll.contains("onerror") || ll.contains("callback null") || ll.contains("ondisabled is null") ||
+                    ll.contains("failed") || ll.contains("exception") || ll.contains("denied") ||
+                    ll.contains("timeout") || ll.contains("unable to") || ll.contains("error -") ||
+                    ll.contains("not connected")
+                )
+        }.take(140)
 
-        val hbmSnapshot = synchronized(sysfsSamples) { sysfsSamples.toList() }
+        val binderErrors = logcatLines.filter { l ->
+            val ll = l.lowercase()
+            !isSelfNoise(ll) && (
+                ll.contains("callback null") || ll.contains("ondisabled is null") ||
+                    ll.contains("bufferqueueproducer") || ll.contains("deadobject") ||
+                    ll.contains("transactiontoolarge") || ll.contains("ipcthreadstate") ||
+                    ll.contains("hwservicemanager") || ll.contains("servicemanager") ||
+                    ll.contains("binder") && (ll.contains("error") || ll.contains("failed") || ll.contains("denied"))
+                )
+        }.take(80)
+
+        val eventLogs = logcatLines.filter { l ->
+            val ll = l.lowercase()
+            ll.contains("am_focused_activity") || ll.contains("biometric") ||
+                ll.contains("fingerprint") || ll.contains("udfps")
+        }.filter { l ->
+            l.contains(" I ", false) && (l.contains("am_") || l.contains("wm_") || l.contains("sysui_") || l.contains("biometric"))
+        }.take(60)
+
+        val progressSteps = extractEnrollmentProgressSteps(
+            logcatLines = logcatLines,
+            preDumpsys = preEnrollDumpsys,
+            postDumpsys = postDumpsys,
+        )
+
+        val allLinesForPidResolution = (enrollCallbacks + errorCallbacks + challengeEvents +
+            snapshot.selinuxPermissions.avcDenialsMatched + logcatLines.take(120)).distinct()
+        val resolvedPids = resolvePidsFromSnapshot(
+            psRaw = rawOutput?.pidProcessMapRaw.orEmpty(),
+            logLines = allLinesForPidResolution,
+        )
 
         return DynamicEnrollmentTrace(
             enrollmentAttempted = enrollmentAttempted,
@@ -172,7 +130,7 @@ class DynamicEnrollmentTracer(
             captureDurationMs = rawOutput?.captureDurationMs ?: 0L,
             inputDevicesRaw = inputDevicesRaw,
             touchEventsCaptured = touchSamples,
-            hbmSysfsTimeline = hbmSnapshot,
+            hbmSysfsTimeline = hbmTimeline,
             logcatMatchedLines = logcatLines,
             dmesgDeltaMatchedLines = dmesgDelta,
             preEnrollFingerprintDumpsys = preEnrollDumpsys,
@@ -180,8 +138,12 @@ class DynamicEnrollmentTracer(
             challengeEvents = challengeEvents,
             enrollCallbacks = enrollCallbacks,
             errorCallbacks = errorCallbacks,
-            duringEnrollDisplayDump = duringDisplayDump,
-            duringEnrollSurfaceFlingerDump = duringSurfaceFlingerDump,
+            duringEnrollDisplayDump = duringDisp,
+            duringEnrollSurfaceFlingerDump = duringSf,
+            resolvedPids = resolvedPids,
+            enrollmentProgressSteps = progressSteps,
+            binderErrorBreakdown = binderErrors,
+            eventLogsMatched = eventLogs,
         )
     }
 
@@ -191,15 +153,211 @@ class DynamicEnrollmentTracer(
             "surfaceflinger", "display", "goodix", "fpc", "silead", "egis", "qfp",
             "qsee", "trusty", "tee", "keymaster", "gatekeeper", "auth", "enroll",
             "acquired", "challenge", "avc:", "hidl", "aidl", "binder", "systemui",
+            "bufferqueueproducer", "gf_hal", "fingerprintcallback", "udfpsdisplaymode",
         )
+
+        private val LOGCAT_PID_REGEX = Regex("""^\d+\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+""")
+
+        fun isSelfNoise(lowerLine: String): Boolean {
+            return lowerLine.contains("fodanalyzer") ||
+                lowerLine.contains("com.topjohnwu.magisk") ||
+                lowerLine.contains("above allowed toast quota") ||
+                lowerLine.contains("live_logcat") ||
+                lowerLine.contains("live_sysfs")
+        }
 
         fun parseFilteredLogcat(raw: String): List<String> {
             return raw.lines()
                 .map { it.trim() }
                 .filter { line ->
-                    line.isNotBlank() && LOG_KEYWORDS.any { kw -> line.contains(kw, ignoreCase = true) }
+                    if (line.isBlank()) return@filter false
+                    val ll = line.lowercase()
+                    !isSelfNoise(ll) && LOG_KEYWORDS.any { kw -> ll.contains(kw) }
                 }
-                .take(800)
+                .take(900)
+        }
+
+        fun parseSysfsTimeline(
+            raw: String,
+            baselines: Map<String, String>,
+            captureStartMs: Long,
+        ): List<SysfsTimelineSample> {
+            if (raw.isBlank()) return emptyList()
+            val out = mutableListOf<SysfsTimelineSample>()
+            val seenInitial = hashSetOf<String>()
+            for (line in raw.lines()) {
+                val pipeIdx = line.indexOf('|')
+                val eqIdx = line.indexOf('=')
+                if (pipeIdx <= 0 || eqIdx <= pipeIdx + 1) continue
+                val tsMs = line.substring(0, pipeIdx).trim().toLongOrNull() ?: 0L
+                val path = line.substring(pipeIdx + 1, eqIdx).trim()
+                val value = line.substring(eqIdx + 1).trim()
+                if (StaticSystemCollector.isSysfsErrorOutput(value)) continue
+                val base = baselines[path] ?: continue
+                if (StaticSystemCollector.isSysfsErrorOutput(base)) continue
+
+                val changed = base != value
+                val offsetMs = if (tsMs > captureStartMs) tsMs - captureStartMs else 0L
+                if (changed || seenInitial.add(path)) {
+                    out.add(
+                        SysfsTimelineSample(
+                            offsetMs = offsetMs,
+                            path = path,
+                            value = value,
+                            changedFromBaseline = changed,
+                        )
+                    )
+                    if (out.size >= 600) break
+                }
+            }
+            return out
+        }
+
+        fun selectBestSfAndDisplaySnapshot(raw: String): Pair<String, String> {
+            if (raw.isBlank()) return "" to ""
+            var bestSf = ""
+            var bestDisp = ""
+            var bestScore = -1
+            var currentSf = StringBuilder()
+            var currentDisp = StringBuilder()
+            var section = ""
+
+            fun finalizeBlock() {
+                val sfStr = currentSf.toString().trim()
+                if (sfStr.isBlank()) return
+                val score = sfStr.lines().sumOf { l ->
+                    val ll = l.lowercase()
+                    when {
+                        ll.contains("fodanalyzer") -> -20
+                        ll.contains("udfpscontrolleroverlay") -> 15
+                        ll.contains("udfps") || ll.contains("fod") || ll.contains("hbm") || ll.contains("lhbm") -> 5
+                        ll.contains("fingerprintenroll") -> 4
+                        ll.contains("dim") -> 2
+                        else -> 0
+                    }.toInt()
+                }
+                if (score >= bestScore) {
+                    bestScore = score
+                    bestSf = sfStr.take(10_000)
+                    bestDisp = currentDisp.toString().trim().take(8_000)
+                }
+            }
+
+            for (line in raw.lines()) {
+                when {
+                    line.startsWith("===SF_SNAP_START:") -> {
+                        currentSf.clear()
+                        currentDisp.clear()
+                        section = "SF"
+                    }
+                    line == "===DISP_SNAP===" -> section = "DISP"
+                    line == "===SF_SNAP_END===" -> {
+                        finalizeBlock()
+                        section = ""
+                    }
+                    section == "SF" -> currentSf.appendLine(line)
+                    section == "DISP" -> currentDisp.appendLine(line)
+                }
+            }
+            return bestSf to bestDisp
+        }
+
+        fun resolvePidsFromSnapshot(psRaw: String, logLines: List<String>): Map<String, String> {
+            val psMap = linkedMapOf<String, String>()
+            var pidFirstFormat = false
+            for (line in psRaw.lines()) {
+                val trimmed = line.trim()
+                if (trimmed.isBlank()) continue
+                if (trimmed.startsWith("PID", ignoreCase = true) || trimmed.startsWith("USER", ignoreCase = true)) {
+                    pidFirstFormat = trimmed.startsWith("PID", ignoreCase = true)
+                    continue
+                }
+                val parts = trimmed.split(Regex("\\s+"), limit = 9)
+                val pidIdx = parts.indexOfFirst { it.all(Char::isDigit) }
+                if (pidIdx < 0) continue
+                val pidToken = parts[pidIdx]
+                val name = when {
+                    pidFirstFormat || pidIdx == 0 -> {
+                        // ps -A -o PID,UID,NAME,ARGS
+                        val afterUid = if (parts.size >= 3) parts.drop(2) else parts.drop(1)
+                        afterUid.distinct().joinToString(" ").trim()
+                    }
+                    else -> {
+                        // ps -A (USER PID PPID ... NAME)
+                        parts.lastOrNull().orEmpty().trim()
+                    }
+                }
+                if (name.isNotBlank()) {
+                    psMap[pidToken] = name.take(160)
+                }
+            }
+
+            val referencedPids = linkedSetOf<String>()
+            val avcPidRegex = Regex("""\bpid=(\d+)""")
+            for (line in logLines) {
+                LOGCAT_PID_REGEX.find(line)?.groupValues?.get(1)?.let { referencedPids.add(it) }
+                avcPidRegex.find(line)?.groupValues?.get(1)?.let { referencedPids.add(it) }
+            }
+
+            val resolved = linkedMapOf<String, String>()
+            for (pid in referencedPids) {
+                psMap[pid]?.let { resolved[pid] = it }
+            }
+            return resolved
+        }
+
+        fun extractEnrollmentProgressSteps(
+            logcatLines: List<String>,
+            preDumpsys: String,
+            postDumpsys: String,
+        ): List<String> {
+            val steps = mutableListOf<String>()
+            for (line in logcatLines) {
+                val ll = line.lowercase()
+                if (ll.contains("onenrollresult") ||
+                    (ll.contains("enroll") && ll.contains("remaining=")) ||
+                    ll.contains("onacquired") ||
+                    ll.contains("fingerprintcallback") ||
+                    ll.contains("udfpsdisplaymode")
+                ) {
+                    steps.add(line.take(260))
+                }
+            }
+            val preStats = extractPrintsStats(preDumpsys)
+            val postStats = extractPrintsStats(postDumpsys)
+            if (preStats != null && postStats != null) {
+                steps.add("dumpsys_delta: pre=($preStats) -> post=($postStats)")
+            }
+            return steps.distinct().take(80)
+        }
+
+        fun extractPrintsStats(dumpsys: String): String? {
+            if (dumpsys.isBlank()) return null
+            val match = Regex("""prints:\s*\[([^\]]+)]""").find(dumpsys) ?: return null
+            return match.groupValues[1].trim()
+        }
+
+        fun hasRealEnrollProgress(
+            logcatLines: List<String>,
+            enrollCallbacks: List<String>,
+            preDumpsys: String,
+            postDumpsys: String,
+        ): Boolean {
+            val combined = enrollCallbacks + logcatLines
+            if (combined.any {
+                    it.contains("onEnrollResult", ignoreCase = true) ||
+                        Regex("""remaining[=:]\s*\d+""", RegexOption.IGNORE_CASE).containsMatchIn(it)
+                }
+            ) {
+                return true
+            }
+            val preCount = Regex("""count=(\d+)""").find(preDumpsys)?.groupValues?.get(1)?.toIntOrNull()
+            val postCount = Regex("""count=(\d+)""").find(postDumpsys)?.groupValues?.get(1)?.toIntOrNull()
+            if (preCount != null && postCount != null && postCount > preCount) return true
+
+            val preEnrollCount = Regex("""enroll=(\d+)""").find(preDumpsys)?.groupValues?.get(1)?.toIntOrNull()
+            val postEnrollCount = Regex("""enroll=(\d+)""").find(postDumpsys)?.groupValues?.get(1)?.toIntOrNull()
+            return preEnrollCount != null && postEnrollCount != null && postEnrollCount > preEnrollCount
         }
 
         fun parseTouchEvents(raw: String): List<TouchEventSample> {
