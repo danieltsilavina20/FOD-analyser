@@ -34,6 +34,36 @@ class ExampleRobolectricTest {
     }
 
     @Test
+    fun `idle screen shows storage permission button and triggers callback`() {
+        var storageClicked = false
+        composeRule.setContent {
+            FodAnalyzerTheme(dynamicColor = false) {
+                MainScreen(
+                    uiState = AnalyzerUiState(
+                        rootStatus = RootStatusUi.Granted("uid=0(root)", "/system/bin/su"),
+                        storageGranted = false,
+                        isGsiSuspected = true,
+                        phase = AnalyzerPhase.Idle,
+                    ),
+                    onStartAnalysis = {},
+                    onRefreshRoot = {},
+                    onRequestStoragePermission = { storageClicked = true },
+                    onConfirmEnrollLaunch = {},
+                    onSkipEnrollAndFinalize = {},
+                    onFinishCapture = {},
+                    onReset = {},
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("grant_storage_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        assertTrue(storageClicked)
+    }
+
+    @Test
     fun `idle screen shows analyze button and triggers callback`() {
         var clicked = false
         composeRule.setContent {
@@ -41,11 +71,13 @@ class ExampleRobolectricTest {
                 MainScreen(
                     uiState = AnalyzerUiState(
                         rootStatus = RootStatusUi.Granted("uid=0(root)", "/system/bin/su"),
+                        storageGranted = true,
                         isGsiSuspected = true,
                         phase = AnalyzerPhase.Idle,
                     ),
                     onStartAnalysis = { clicked = true },
                     onRefreshRoot = {},
+                    onRequestStoragePermission = {},
                     onConfirmEnrollLaunch = {},
                     onSkipEnrollAndFinalize = {},
                     onFinishCapture = {},
@@ -73,6 +105,7 @@ class ExampleRobolectricTest {
                     ),
                     onStartAnalysis = {},
                     onRefreshRoot = {},
+                    onRequestStoragePermission = {},
                     onConfirmEnrollLaunch = { confirmed = true },
                     onSkipEnrollAndFinalize = {},
                     onFinishCapture = {},

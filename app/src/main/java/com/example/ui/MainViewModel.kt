@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 sealed interface RootStatusUi {
@@ -47,9 +48,11 @@ sealed interface AnalyzerPhase {
 
 data class AnalyzerUiState(
     val rootStatus: RootStatusUi = RootStatusUi.Checking,
+    val storageGranted: Boolean = false,
     val deviceLabel: String = "${Build.MANUFACTURER} ${Build.MODEL}",
     val androidLabel: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
     val isGsiSuspected: Boolean? = null,
+    val previousCrashNotice: String? = null,
     val phase: AnalyzerPhase = AnalyzerPhase.Idle,
 )
 
@@ -67,7 +70,12 @@ class MainViewModel @JvmOverloads constructor(
     )
     private val dynamicTracer = DynamicEnrollmentTracer(runner)
 
-    private val _uiState = MutableStateFlow(AnalyzerUiState())
+    private val _uiState = MutableStateFlow(
+        AnalyzerUiState(
+            storageGranted = runCatching { SuCommandRunner.hasStorageAccess(application) }.getOrDefault(false),
+            previousCrashNotice = readAndClearLastCrash(application),
+        )
+    )
     val uiState: StateFlow<AnalyzerUiState> = _uiState.asStateFlow()
 
     private var lastRootCheck = RootCheckResult(false, "non vérifié", null)
@@ -76,25 +84,39 @@ class MainViewModel @JvmOverloads constructor(
 
     init {
         refreshRootStatus()
+        refreshStorageStatus()
+    }
+
+    fun refreshStorageStatus() {
+        val granted = runCatching {
+            SuCommandRunner.hasStorageAccess(getApplication())
+        }.getOrDefault(false)
+        _uiState.update { it.copy(storageGranted = granted) }
     }
 
     fun refreshRootStatus() {
         viewModelScope.launch {
-            _uiState.update { it.copy(rootStatus = RootStatusUi.Checking) }
-            val check = runner.checkRootAccess()
-            lastRootCheck = check
-            val gsiQuick = runner.execShell("getprop ro.product.system.name", 2_000L).stdout
-                .lowercase()
-                .let { it.contains("gsi") || it.contains("treble") || it.contains("aosp") }
-            _uiState.update {
-                it.copy(
-                    rootStatus = if (check.granted) {
-                        RootStatusUi.Granted(check.idOutput, check.suPath)
-                    } else {
-                        RootStatusUi.Denied(check.idOutput)
-                    },
-                    isGsiSuspected = gsiQuick,
-                )
+            try {
+                _uiState.update { it.copy(rootStatus = RootStatusUi.Checking) }
+                val check = runner.checkRootAccess()
+                lastRootCheck = check
+                val gsiQuick = runner.execShell("getprop ro.product.system.name", 2_000L).stdout
+                    .lowercase()
+                    .let { it.contains("gsi") || it.contains("treble") || it.contains("aosp") }
+                _uiState.update {
+                    it.copy(
+                        rootStatus = if (check.granted) {
+                            RootStatusUi.Granted(check.idOutput, check.suPath)
+                        } else {
+                            RootStatusUi.Denied(check.idOutput)
+                        },
+                        isGsiSuspected = gsiQuick,
+                    )
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(rootStatus = RootStatusUi.Denied(t.message ?: t.javaClass.simpleName))
+                }
             }
         }
     }
@@ -110,6 +132,7 @@ class MainViewModel @JvmOverloads constructor(
                 lastRootCheck = root
                 _uiState.update {
                     it.copy(
+                        previousCrashNotice = null,
                         rootStatus = if (root.granted) {
                             RootStatusUi.Granted(root.idOutput, root.suPath)
                         } else {
@@ -133,7 +156,11 @@ class MainViewModel @JvmOverloads constructor(
                 }
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(phase = AnalyzerPhase.Error(t.message ?: "Erreur lors de la collecte statique"))
+                    it.copy(
+                        phase = AnalyzerPhase.Error(
+                            "${t.javaClass.simpleName}: ${t.message ?: "Erreur lors de la collecte statique"}",
+                        )
+                    )
                 }
             }
         }
@@ -142,28 +169,38 @@ class MainViewModel @JvmOverloads constructor(
     fun beginLiveEnrollmentCapture(launchEnrollmentActivity: (Intent) -> Boolean) {
         val snapshot = currentSnapshot ?: return
         viewModelScope.launch {
-            val captureDir = File(getApplication<Application>().filesDir, "live_capture")
-            dynamicTracer.startCapture(viewModelScope, snapshot, captureDir)
+            try {
+                val captureDir = File(getApplication<Application>().filesDir, "live_capture")
+                dynamicTracer.startCapture(viewModelScope, snapshot, captureDir)
 
-            val (method, launched) = tryOpenSystemEnrollment(launchEnrollmentActivity)
-            dynamicTracer.recordEnrollmentLaunch(method, launched)
+                val (method, launched) = tryOpenSystemEnrollment(launchEnrollmentActivity)
+                dynamicTracer.recordEnrollmentLaunch(method, launched)
 
-            _uiState.update {
-                it.copy(phase = AnalyzerPhase.CapturingLiveEnrollment(method, 0))
-            }
-            timerJob?.cancel()
-            timerJob = viewModelScope.launch {
-                var sec = 0
-                while (isActive) {
-                    delay(1_000L)
-                    sec++
-                    _uiState.update { state ->
-                        if (state.phase is AnalyzerPhase.CapturingLiveEnrollment) {
-                            state.copy(phase = state.phase.copy(elapsedSec = sec))
-                        } else {
-                            state
+                _uiState.update {
+                    it.copy(phase = AnalyzerPhase.CapturingLiveEnrollment(method, 0))
+                }
+                timerJob?.cancel()
+                timerJob = viewModelScope.launch {
+                    var sec = 0
+                    while (isActive) {
+                        delay(1_000L)
+                        sec++
+                        _uiState.update { state ->
+                            if (state.phase is AnalyzerPhase.CapturingLiveEnrollment) {
+                                state.copy(phase = state.phase.copy(elapsedSec = sec))
+                            } else {
+                                state
+                            }
                         }
                     }
+                }
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        phase = AnalyzerPhase.Error(
+                            "${t.javaClass.simpleName}: ${t.message ?: "Erreur lors de l'ouverture de l'enrôlement"}",
+                        )
+                    )
                 }
             }
         }
@@ -194,7 +231,7 @@ class MainViewModel @JvmOverloads constructor(
                     collectorExecutionLog = snapshot.collectorLog,
                 )
 
-                val diagnosticReport = kotlinx.coroutines.withContext(Dispatchers.Default) {
+                val diagnosticReport = withContext(Dispatchers.Default) {
                     causalAnalyzer.analyze(fullAnalysis)
                 }
                 val exportOutcome = exporter.exportToSdcard(fullAnalysis, diagnosticReport)
@@ -204,7 +241,11 @@ class MainViewModel @JvmOverloads constructor(
                 }
             } catch (t: Throwable) {
                 _uiState.update {
-                    it.copy(phase = AnalyzerPhase.Error(t.message ?: "Erreur lors de la corrélation/export"))
+                    it.copy(
+                        phase = AnalyzerPhase.Error(
+                            "${t.javaClass.simpleName}: ${t.message ?: "Erreur lors de la corrélation/export"}",
+                        )
+                    )
                 }
             }
         }
@@ -212,7 +253,7 @@ class MainViewModel @JvmOverloads constructor(
 
     fun resetToIdle() {
         timerJob?.cancel()
-        _uiState.update { it.copy(phase = AnalyzerPhase.Idle) }
+        _uiState.update { it.copy(phase = AnalyzerPhase.Idle, previousCrashNotice = null) }
     }
 
     private suspend fun tryOpenSystemEnrollment(
@@ -240,11 +281,23 @@ class MainViewModel @JvmOverloads constructor(
             }
         }
 
-        // Root shell fallback only if standard intents are blocked on a custom GSI
         val amRes = runner.execRoot(
             "am start -a android.settings.FINGERPRINT_ENROLL || am start -a android.settings.BIOMETRIC_ENROLL || am start -a android.settings.SECURITY_SETTINGS",
             4_000L,
         )
         return "ROOT_AM_START" to amRes.isSuccess
+    }
+
+    companion object {
+        private fun readAndClearLastCrash(app: Application): String? {
+            return runCatching {
+                val f = File(app.filesDir, "last_crash.txt")
+                if (f.exists()) {
+                    val txt = f.readText().take(600)
+                    f.delete()
+                    txt.ifBlank { null }
+                } else null
+            }.getOrNull()
+        }
     }
 }

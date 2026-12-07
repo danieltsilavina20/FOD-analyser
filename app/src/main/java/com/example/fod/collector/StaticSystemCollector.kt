@@ -14,11 +14,9 @@ import com.example.fod.model.ConfigFileExcerpt
 import com.example.fod.model.DisplayHbmPowerAndAodInventory
 import com.example.fod.model.HalInterfaceEntry
 import com.example.fod.model.HalVintfAndBinderInventory
-import com.example.fod.model.NativeBinariesAndElfAudit
 import com.example.fod.model.PackageEntry
 import com.example.fod.model.PackagesOverlaysAndInitRc
 import com.example.fod.model.ProcessEntry
-import com.example.fod.model.SelinuxAndPermissionsInventory
 import com.example.fod.model.SysfsNodeSnapshot
 import com.example.fod.model.SystemPropertiesInventory
 import com.example.fod.model.UdfpsAndSensorConfig
@@ -27,16 +25,16 @@ import com.example.fod.model.VintfFileContent
 import com.example.fod.root.CommandResult
 import com.example.fod.root.CommandRunner
 import com.example.fod.root.RootCheckResult
-import java.time.Instant
+import com.example.fod.root.SuCommandRunner
 
 data class StaticAuditSnapshot(
     val metadata: AnalysisMetadata,
     val systemProperties: SystemPropertiesInventory,
     val udfpsAndSensor: UdfpsAndSensorConfig,
     val halVintfBinder: HalVintfAndBinderInventory,
-    val nativeBinariesElf: NativeBinariesAndElfAudit,
+    val nativeBinariesElf: com.example.fod.model.NativeBinariesAndElfAudit,
     val packagesOverlaysInit: PackagesOverlaysAndInitRc,
-    val selinuxPermissions: SelinuxAndPermissionsInventory,
+    val selinuxPermissions: com.example.fod.model.SelinuxAndPermissionsInventory,
     val displayHbmPowerAod: DisplayHbmPowerAndAodInventory,
     val discoveredHbmNodePaths: List<String>,
     val hbmBaselines: Map<String, String>,
@@ -83,7 +81,7 @@ class StaticSystemCollector(
         val (displayHbm, hbmPaths, hbmBaselines) = collectDisplayHbmPowerAod(log)
 
         val dmesgPre = runTracked(log, "dmesg_baseline", "dmesg -T || dmesg") {
-            runner.execRoot("dmesg -T 2>/dev/null || dmesg", 6_000L)
+            runner.execRoot("dmesg -T 2>/dev/null | tail -n 300 || dmesg 2>/dev/null | tail -n 300", 6_000L)
         }
 
         val totalDuration = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
@@ -138,7 +136,7 @@ class StaticSystemCollector(
         }
 
         return AnalysisMetadata(
-            generatedAtIso = Instant.now().toString(),
+            generatedAtIso = SuCommandRunner.isoNow(),
             analysisDurationMs = System.currentTimeMillis() - startMs,
             appVersionName = versionName,
             appVersionCode = versionCode,
@@ -209,28 +207,29 @@ class StaticSystemCollector(
 
     private suspend fun collectUdfpsAndSensor(log: MutableList<CollectorExecutionEntry>): UdfpsAndSensorConfig {
         val pm = context.packageManager
-        val hasFpFeature = pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+        val hasFpFeature = runCatching { pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT) }.getOrDefault(false)
         val hasBioFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            pm.hasSystemFeature("android.hardware.biometrics.face") || hasFpFeature
+            runCatching { pm.hasSystemFeature("android.hardware.biometrics.face") || hasFpFeature }.getOrDefault(hasFpFeature)
         } else {
             hasFpFeature
         }
+        @Suppress("DEPRECATION")
         val fpCompat = runCatching {
             val mgr = FingerprintManagerCompat.from(context)
             "hardwareDetected=${mgr.isHardwareDetected}, hasEnrolled=${mgr.hasEnrolledFingerprints()}"
         }.getOrElse { "unavailable:${it.message}" }
 
         val dumpsysFp = runTracked(log, "dumpsys_fingerprint", "dumpsys fingerprint") {
-            runner.execRoot("dumpsys fingerprint", 8_000L)
+            runner.execRoot("dumpsys fingerprint 2>/dev/null", 8_000L)
         }
         val dumpsysBio = runTracked(log, "dumpsys_biometric", "dumpsys biometric") {
-            runner.execRoot("dumpsys biometric", 8_000L)
+            runner.execRoot("dumpsys biometric 2>/dev/null", 8_000L)
         }
         val overlayDumpSysUi = runTracked(log, "overlay_dump_systemui", "cmd overlay dump com.android.systemui") {
-            runner.execRoot("cmd overlay dump com.android.systemui", 6_000L)
+            runner.execRoot("cmd overlay dump com.android.systemui 2>/dev/null | head -n 400", 6_000L)
         }
         val overlayDumpFw = runTracked(log, "overlay_dump_android", "cmd overlay dump android") {
-            runner.execRoot("cmd overlay dump android", 6_000L)
+            runner.execRoot("cmd overlay dump android 2>/dev/null | head -n 400", 6_000L)
         }
 
         val combined = dumpsysFp.stdout + "\n" + dumpsysBio.stdout
@@ -257,8 +256,8 @@ class StaticSystemCollector(
             udfpsSensorLocations = locations,
             frameworkResUdfpsConfigs = fwConfigs,
             systemUiUdfpsConfigs = sysUiConfigs,
-            dumpsysFingerprintRaw = dumpsysFp.stdout.take(40_000),
-            dumpsysBiometricRaw = dumpsysBio.stdout.take(40_000),
+            dumpsysFingerprintRaw = dumpsysFp.stdout.take(30_000),
+            dumpsysBiometricRaw = dumpsysBio.stdout.take(30_000),
         )
     }
 
@@ -270,32 +269,31 @@ class StaticSystemCollector(
             runner.execRoot("service list 2>/dev/null | grep -iE 'fingerprint|biometric|display|surfaceflinger|power|window|aod|fod' || true", 8_000L)
         }
         val psRes = runTracked(log, "ps_biometric_display", "ps -AZ | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer|tee|goodix|fpc|silead|egis|qfp|fod'") {
-            runner.execRoot("ps -AZ 2>/dev/null | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer|tee|goodix|fpc|silead|egis|qfp|fod' || ps -ef | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer' || true", 8_000L)
+            runner.execRoot("ps -AZ 2>/dev/null | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer|tee|goodix|fpc|silead|egis|qfp|fod' || ps -ef 2>/dev/null | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer' || true", 8_000L)
         }
 
         val vintfFiles = mutableListOf<VintfFileContent>()
         val vintfFind = runTracked(log, "vintf_files_find", "find /vendor/etc/vintf /system_ext/etc/vintf /system/etc/vintf /odm/etc/vintf -type f") {
-            runner.execRoot("find /vendor/etc/vintf /system_ext/etc/vintf /system/etc/vintf /odm/etc/vintf -type f 2>/dev/null || true", 6_000L)
+            runner.execRoot("find /vendor/etc/vintf /system_ext/etc/vintf /system/etc/vintf /odm/etc/vintf -type f 2>/dev/null | head -n 20 || true", 6_000L)
         }
-        for (path in vintfFind.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.take(24)) {
-            val contentRes = runner.execRoot("cat ${com.example.fod.root.SuCommandRunner.shellQuote(path)} 2>/dev/null", 4_000L)
-            if (contentRes.isSuccess && contentRes.stdout.isNotBlank()) {
-                val snippets = contentRes.stdout.lines()
-                    .filter { l ->
-                        val ll = l.lowercase()
-                        ll.contains("fingerprint") || ll.contains("biometrics") || ll.contains("composer") || ll.contains("display") || ll.contains("fod")
-                    }
-                    .take(40)
-                if (snippets.isNotEmpty() || path.contains("manifest")) {
-                    vintfFiles.add(
-                        VintfFileContent(
-                            path = path,
-                            partition = detectPartition(path),
-                            matchedXmlSnippets = snippets,
-                            rawExcerpt = contentRes.stdout.take(8_000),
-                        )
-                    )
+        val vintfPaths = vintfFind.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.take(16)
+        val vintfContents = batchReadFiles(runner, vintfPaths, maxBytesPerFile = 6_000)
+        for ((path, content) in vintfContents) {
+            val snippets = content.lines()
+                .filter { l ->
+                    val ll = l.lowercase()
+                    ll.contains("fingerprint") || ll.contains("biometrics") || ll.contains("composer") || ll.contains("display") || ll.contains("fod")
                 }
+                .take(40)
+            if (snippets.isNotEmpty() || path.contains("manifest")) {
+                vintfFiles.add(
+                    VintfFileContent(
+                        path = path,
+                        partition = detectPartition(path),
+                        matchedXmlSnippets = snippets,
+                        rawExcerpt = content.take(6_000),
+                    )
+                )
             }
         }
 
@@ -380,14 +378,14 @@ class StaticSystemCollector(
             .take(120)
 
         val xmlFind = runTracked(log, "find_fod_xml", "find /vendor/etc /odm/etc /system_ext/etc /system/etc /product/etc -name '*.xml'") {
-            runner.execRoot("grep -rilE 'udfps|fod|fingerprint|biometrics' /vendor/etc /odm/etc /system_ext/etc /product/etc 2>/dev/null | head -n 30 || true", 8_000L)
+            runner.execRoot("grep -rilE 'udfps|fod|fingerprint|biometrics' /vendor/etc /odm/etc /system_ext/etc /product/etc 2>/dev/null | head -n 16 || true", 8_000L)
         }
-        val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 20)
+        val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 16)
 
         val initFind = runTracked(log, "find_init_rc", "grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /*/etc/init") {
-            runner.execRoot("grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /vendor/etc/init /odm/etc/init /system/etc/init /system_ext/etc/init 2>/dev/null | head -n 30 || true", 8_000L)
+            runner.execRoot("grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /vendor/etc/init /odm/etc/init /system/etc/init /system_ext/etc/init 2>/dev/null | head -n 16 || true", 8_000L)
         }
-        val initConfigs = readConfigExcerpts(initFind.stdout, maxFiles = 20)
+        val initConfigs = readConfigExcerpts(initFind.stdout, maxFiles = 16)
 
         return PackagesOverlaysAndInitRc(
             biometricRelatedPackages = packages,
@@ -398,25 +396,62 @@ class StaticSystemCollector(
     }
 
     private suspend fun readConfigExcerpts(pathListRaw: String, maxFiles: Int): List<ConfigFileExcerpt> {
-        val result = mutableListOf<ConfigFileExcerpt>()
         val paths = pathListRaw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct().take(maxFiles)
-        for (p in paths) {
-            val catRes = runner.execRoot("cat ${com.example.fod.root.SuCommandRunner.shellQuote(p)} 2>/dev/null", 4_000L)
-            if (catRes.isSuccess && catRes.stdout.isNotBlank()) {
-                val matched = catRes.stdout.lines()
-                    .filter { line ->
-                        val l = line.lowercase()
-                        l.contains("fod") || l.contains("udfps") || l.contains("fingerprint") || l.contains("biometric") || l.contains("hbm") || l.contains("service ") || l.contains("chown") || l.contains("chmod")
+        val contents = batchReadFiles(runner, paths, maxBytesPerFile = 5_000)
+        return contents.map { (p, text) ->
+            val matched = text.lines()
+                .filter { line ->
+                    val l = line.lowercase()
+                    l.contains("fod") || l.contains("udfps") || l.contains("fingerprint") || l.contains("biometric") || l.contains("hbm") || l.contains("service ") || l.contains("chown") || l.contains("chmod")
+                }
+                .take(40)
+            ConfigFileExcerpt(
+                path = p,
+                partition = detectPartition(p),
+                matchedLines = matched,
+                rawContentExcerpt = text.take(5_000),
+            )
+        }
+    }
+
+    private suspend fun batchReadFiles(
+        runner: CommandRunner,
+        paths: List<String>,
+        maxBytesPerFile: Int,
+    ): Map<String, String> {
+        if (paths.isEmpty()) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        for (chunk in paths.chunked(6)) {
+            val script = chunk.joinToString("\n") { p ->
+                val q = SuCommandRunner.shellQuote(p)
+                """
+                echo "===FOD_FILE_START:$p==="
+                head -c $maxBytesPerFile $q 2>/dev/null || true
+                echo ""
+                echo "===FOD_FILE_END==="
+                """.trimIndent()
+            }
+            val res = runner.execRoot(script, 8_000L)
+            var currentPath: String? = null
+            val sb = StringBuilder()
+            for (line in res.stdout.lines()) {
+                when {
+                    line.startsWith("===FOD_FILE_START:") && line.endsWith("===") -> {
+                        currentPath = line.removePrefix("===FOD_FILE_START:").removeSuffix("===")
+                        sb.clear()
                     }
-                    .take(50)
-                result.add(
-                    ConfigFileExcerpt(
-                        path = p,
-                        partition = detectPartition(p),
-                        matchedLines = matched,
-                        rawContentExcerpt = catRes.stdout.take(6_000),
-                    )
-                )
+                    line == "===FOD_FILE_END===" -> {
+                        val cp = currentPath
+                        if (cp != null && sb.isNotBlank()) {
+                            result[cp] = sb.toString().trim()
+                        }
+                        currentPath = null
+                    }
+                    currentPath != null -> {
+                        if (sb.isNotEmpty()) sb.append('\n')
+                        sb.append(line)
+                    }
+                }
             }
         }
         return result
@@ -425,48 +460,52 @@ class StaticSystemCollector(
     private suspend fun collectDisplayHbmPowerAod(
         log: MutableList<CollectorExecutionEntry>,
     ): Triple<DisplayHbmPowerAndAodInventory, List<String>, Map<String, String>> {
-        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
-        @Suppress("DEPRECATION")
-        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        display?.getRealMetrics(metrics)
-        val resolution = "${metrics.widthPixels}x${metrics.heightPixels}"
-        val densityDpi = metrics.densityDpi
-        val refreshRate = display?.refreshRate ?: 60f
+        var resolution = "unknown"
+        var densityDpi = 0
+        var refreshRate = 60f
+        runCatching {
+            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+            @Suppress("DEPRECATION")
+            val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display?.getRealMetrics(metrics)
+            resolution = "${metrics.widthPixels}x${metrics.heightPixels}"
+            densityDpi = metrics.densityDpi
+            refreshRate = display?.refreshRate ?: 60f
+        }
 
         val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find /sys -maxdepth 5 matching hbm/fod/lhbm/dimlayer/notify_fppress") {
             runner.execRoot(
-                "find /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' \\) 2>/dev/null | head -n 60 || true",
+                "find /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' \\) 2>/dev/null | head -n 40 || true",
                 8_000L,
             )
         }
-        val hbmPaths = findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
-        val hbmNodes = mutableListOf<SysfsNodeSnapshot>()
+        val hbmPaths = findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct().take(30)
+        val hbmNodes = batchReadSysfs(hbmPaths)
         val hbmBaselines = linkedMapOf<String, String>()
-        for (path in hbmPaths.take(40)) {
-            val snap = readSysfsSnapshot(path)
-            hbmNodes.add(snap)
+        for (snap in hbmNodes) {
             if (snap.readable && snap.value != null) {
-                hbmBaselines[path] = snap.value
+                hbmBaselines[snap.path] = snap.value
             }
         }
 
         val findBacklight = runTracked(log, "find_backlight_sysfs", "find /sys/class/backlight -maxdepth 3") {
-            runner.execRoot("find /sys/class/backlight -maxdepth 3 \\( -name 'brightness' -o -name 'max_brightness' -o -name 'actual_brightness' \\) 2>/dev/null | head -n 20 || true", 5_000L)
+            runner.execRoot("find /sys/class/backlight -maxdepth 3 \\( -name 'brightness' -o -name 'max_brightness' -o -name 'actual_brightness' \\) 2>/dev/null | head -n 15 || true", 5_000L)
         }
-        val backlightNodes = findBacklight.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { p ->
-            val snap = readSysfsSnapshot(p)
-            if (snap.readable && snap.value != null && p.endsWith("/brightness")) {
-                hbmBaselines[p] = snap.value
+        val backlightPaths = findBacklight.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val backlightNodes = batchReadSysfs(backlightPaths)
+        for (snap in backlightNodes) {
+            if (snap.readable && snap.value != null && snap.path.endsWith("/brightness")) {
+                hbmBaselines[snap.path] = snap.value
             }
-            snap
         }
 
         val findDrm = runTracked(log, "find_drm_sysfs", "find /sys/class/drm -maxdepth 3") {
-            runner.execRoot("find /sys/class/drm -maxdepth 3 \\( -name 'status' -o -name 'enabled' -o -iname '*hbm*' -o -iname '*aod*' \\) 2>/dev/null | head -n 20 || true", 5_000L)
+            runner.execRoot("find /sys/class/drm -maxdepth 3 \\( -name 'status' -o -name 'enabled' -o -iname '*hbm*' -o -iname '*aod*' \\) 2>/dev/null | head -n 15 || true", 5_000L)
         }
-        val drmNodes = findDrm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { readSysfsSnapshot(it) }
+        val drmPaths = findDrm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val drmNodes = batchReadSysfs(drmPaths)
 
         val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' || true"
         val aodRes = runTracked(log, "settings_aod_doze", aodCmd) { runner.execRoot(aodCmd, 5_000L) }
@@ -476,10 +515,10 @@ class StaticSystemCollector(
         }.toMap()
 
         val dumpsysDisplay = runTracked(log, "dumpsys_display", "dumpsys display") {
-            runner.execRoot("dumpsys display 2>/dev/null | head -n 250", 6_000L)
+            runner.execRoot("dumpsys display 2>/dev/null | head -n 220", 6_000L)
         }
         val dumpsysSf = runTracked(log, "dumpsys_surfaceflinger", "dumpsys SurfaceFlinger") {
-            runner.execRoot("dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hbm|fod|udfps|layer|brightness|hdr|display|refresh' | head -n 120 || true", 6_000L)
+            runner.execRoot("dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hbm|fod|udfps|layer|brightness|hdr|display|refresh' | head -n 100 || true", 6_000L)
         }
         val dumpsysPower = runTracked(log, "dumpsys_power", "dumpsys power") {
             runner.execRoot("dumpsys power 2>/dev/null | grep -iE 'doze|wakefulness|dream|aod|screen|brightness' | head -n 100 || true", 6_000L)
@@ -496,8 +535,8 @@ class StaticSystemCollector(
                 backlightNodes = backlightNodes,
                 drmDisplayNodes = drmNodes,
                 aodAndDozeSettings = aodMap,
-                dumpsysDisplayExcerpt = dumpsysDisplay.stdout.take(16_000),
-                dumpsysSurfaceFlingerExcerpt = dumpsysSf.stdout.take(12_000),
+                dumpsysDisplayExcerpt = dumpsysDisplay.stdout.take(14_000),
+                dumpsysSurfaceFlingerExcerpt = dumpsysSf.stdout.take(10_000),
                 dumpsysPowerExcerpt = dumpsysPower.stdout.take(10_000),
             ),
             monitoredPaths,
@@ -505,22 +544,57 @@ class StaticSystemCollector(
         )
     }
 
-    private suspend fun readSysfsSnapshot(path: String): SysfsNodeSnapshot {
-        val q = com.example.fod.root.SuCommandRunner.shellQuote(path)
-        val lsRes = runner.execRoot("ls -ldZ $q 2>/dev/null", 3_000L)
-        val lsParts = lsRes.stdout.trim().split(Regex("\\s+"))
-        val perms = lsParts.firstOrNull()
-        val label = lsParts.firstOrNull { it.contains("u:") }
-        val catRes = runner.execRoot("cat $q 2>&1", 3_000L)
-        val readable = catRes.isSuccess && !catRes.stdout.contains("Permission denied", ignoreCase = true)
-        return SysfsNodeSnapshot(
-            path = path,
-            readable = readable,
-            value = if (readable) catRes.stdout.trim().take(500) else null,
-            permissions = perms,
-            selinuxLabel = label,
-            error = if (!readable) catRes.stdout.ifBlank { catRes.stderr }.trim().take(300) else null,
-        )
+    private suspend fun batchReadSysfs(paths: List<String>): List<SysfsNodeSnapshot> {
+        if (paths.isEmpty()) return emptyList()
+        val out = mutableListOf<SysfsNodeSnapshot>()
+        for (chunk in paths.chunked(20)) {
+            val script = chunk.joinToString("\n") { p ->
+                val q = SuCommandRunner.shellQuote(p)
+                """
+                ls_out=$(ls -ldZ $q 2>/dev/null | tr '\n' ' ')
+                if [ -f $q ] || [ -r $q ]; then
+                  val_out=$(head -c 256 $q 2>&1 | tr '\n' ' ')
+                  echo "SYSFS_ROW|$p|${'$'}ls_out|${'$'}val_out"
+                else
+                  echo "SYSFS_ROW|$p|${'$'}ls_out|__NOT_READABLE__"
+                fi
+                """.trimIndent()
+            }
+            val res = runner.execRoot(script, 6_000L)
+            val parsedMap = linkedMapOf<String, SysfsNodeSnapshot>()
+            for (line in res.stdout.lines()) {
+                if (!line.startsWith("SYSFS_ROW|")) continue
+                val parts = line.split("|", limit = 4)
+                if (parts.size < 4) continue
+                val p = parts[1]
+                val lsParts = parts[2].trim().split(Regex("\\s+"))
+                val perms = lsParts.firstOrNull()?.takeIf { it.isNotBlank() }
+                val label = lsParts.firstOrNull { it.contains("u:") }
+                val rawVal = parts[3].trim()
+                val unreadable = rawVal == "__NOT_READABLE__" || rawVal.contains("Permission denied", true) || rawVal.contains("Is a directory", true)
+                parsedMap[p] = SysfsNodeSnapshot(
+                    path = p,
+                    readable = !unreadable,
+                    value = if (!unreadable) rawVal.take(300) else null,
+                    permissions = perms,
+                    selinuxLabel = label,
+                    error = if (unreadable) rawVal.ifBlank { "non lisible" } else null,
+                )
+            }
+            for (p in chunk) {
+                out.add(
+                    parsedMap[p] ?: SysfsNodeSnapshot(
+                        path = p,
+                        readable = false,
+                        value = null,
+                        permissions = null,
+                        selinuxLabel = null,
+                        error = "Sysfs inaccessible",
+                    )
+                )
+            }
+        }
+        return out
     }
 
     private suspend fun runTracked(
@@ -529,7 +603,9 @@ class StaticSystemCollector(
         commandDesc: String,
         block: suspend () -> CommandResult,
     ): CommandResult {
-        val res = block()
+        val res = runCatching { block() }.getOrElse { t ->
+            CommandResult(-1, "", t.message ?: t.javaClass.simpleName, 0L, false)
+        }
         val status = when {
             res.timedOut -> "PARTIAL"
             res.isSuccess && res.stdout.isNotBlank() -> "VERIFIED"

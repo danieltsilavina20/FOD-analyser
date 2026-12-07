@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.SdStorage
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -74,6 +76,7 @@ fun MainScreen(
     uiState: AnalyzerUiState,
     onStartAnalysis: () -> Unit,
     onRefreshRoot: () -> Unit,
+    onRequestStoragePermission: () -> Unit,
     onConfirmEnrollLaunch: () -> Unit,
     onSkipEnrollAndFinalize: () -> Unit,
     onFinishCapture: () -> Unit,
@@ -115,7 +118,32 @@ fun MainScreen(
                 EnvironmentCard(
                     uiState = uiState,
                     onRefreshRoot = onRefreshRoot,
+                    onRequestStoragePermission = onRequestStoragePermission,
                 )
+
+                if (!uiState.previousCrashNotice.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "Journal du dernier arrêt inattendu :",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                            Text(
+                                text = uiState.previousCrashNotice,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
 
                 AnimatedContent(
                     targetState = uiState.phase,
@@ -194,8 +222,8 @@ private fun HeaderSection(uiState: AnalyzerUiState) {
             contentDescription = stringResource(R.string.cd_fod_emblem),
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(56.dp)
-                .clip(RoundedCornerShape(16.dp)),
+                .size(52.dp)
+                .clip(RoundedCornerShape(14.dp)),
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -208,7 +236,7 @@ private fun HeaderSection(uiState: AnalyzerUiState) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
                 text = "${uiState.deviceLabel} • ${uiState.androidLabel}",
                 style = MaterialTheme.typography.labelSmall,
@@ -224,6 +252,7 @@ private fun HeaderSection(uiState: AnalyzerUiState) {
 private fun EnvironmentCard(
     uiState: AnalyzerUiState,
     onRefreshRoot: () -> Unit,
+    onRequestStoragePermission: () -> Unit,
 ) {
     ElevatedCard(
         modifier = Modifier.fillMaxWidth(),
@@ -233,8 +262,8 @@ private fun EnvironmentCard(
         ),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -275,6 +304,50 @@ private fun EnvironmentCard(
                     Icon(
                         imageVector = Icons.Outlined.Refresh,
                         contentDescription = stringResource(R.string.btn_recheck_root),
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val storageTint = if (uiState.storageGranted) {
+                    MaterialTheme.colorScheme.tertiary
+                } else {
+                    MaterialTheme.colorScheme.error
+                }
+                Icon(
+                    imageVector = Icons.Outlined.SdStorage,
+                    contentDescription = stringResource(R.string.cd_storage_badge),
+                    tint = storageTint,
+                    modifier = Modifier.size(22.dp),
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.storage_status_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = stringResource(
+                            if (uiState.storageGranted) R.string.storage_granted else R.string.storage_denied
+                        ),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = storageTint,
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onRequestStoragePermission,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("grant_storage_button"),
+                ) {
+                    Text(
+                        text = if (uiState.storageGranted) "Gérer" else stringResource(R.string.btn_grant_storage),
+                        style = MaterialTheme.typography.labelMedium,
                     )
                 }
             }
@@ -372,7 +445,7 @@ private fun IdleActionPanel(onStartAnalysis: () -> Unit) {
                 onClick = onStartAnalysis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(56.dp)
+                    .height(54.dp)
                     .testTag("start_analysis_button"),
                 shape = RoundedCornerShape(16.dp),
             ) {

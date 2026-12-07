@@ -6,6 +6,7 @@ import com.example.fod.model.TouchEventSample
 import com.example.fod.root.CommandRunner
 import com.example.fod.root.LiveCaptureHandle
 import com.example.fod.root.SuCommandRunner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,7 +14,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
-import java.time.Instant
 
 class DynamicEnrollmentTracer(
     private val runner: CommandRunner,
@@ -35,7 +35,7 @@ class DynamicEnrollmentTracer(
     ): Boolean {
         sysfsSamples.clear()
         captureStartMs = System.currentTimeMillis()
-        captureStartIso = Instant.now().toString()
+        captureStartIso = SuCommandRunner.isoNow()
 
         preEnrollDumpsys = runner.execRoot("dumpsys fingerprint 2>/dev/null", 5_000L).stdout.take(16_000)
         inputDevicesRaw = runner.execRoot("cat /proc/bus/input/devices 2>/dev/null || getevent -p 2>/dev/null", 5_000L)
@@ -50,32 +50,38 @@ class DynamicEnrollmentTracer(
             }
             pollerJob = scope.launch(Dispatchers.IO) {
                 while (isActive) {
-                    val res = runner.execRoot(batchCmd, 2_000L)
-                    val offsetMs = System.currentTimeMillis() - captureStartMs
-                    if (res.isSuccess) {
-                        for (line in res.stdout.lines()) {
-                            val idx = line.indexOf('=')
-                            if (idx > 0) {
-                                val p = line.substring(0, idx).trim()
-                                val v = line.substring(idx + 1).trim()
-                                val base = snapshot.hbmBaselines[p]
-                                val changed = base != null && base != v
-                                synchronized(sysfsSamples) {
-                                    if (sysfsSamples.size < 600 && (changed || sysfsSamples.none { it.path == p })) {
-                                        sysfsSamples.add(
-                                            SysfsTimelineSample(
-                                                offsetMs = offsetMs,
-                                                path = p,
-                                                value = v,
-                                                changedFromBaseline = changed,
+                    try {
+                        val res = runner.execRoot(batchCmd, 2_000L)
+                        val offsetMs = System.currentTimeMillis() - captureStartMs
+                        if (res.isSuccess) {
+                            for (line in res.stdout.lines()) {
+                                val idx = line.indexOf('=')
+                                if (idx > 0) {
+                                    val p = line.substring(0, idx).trim()
+                                    val v = line.substring(idx + 1).trim()
+                                    val base = snapshot.hbmBaselines[p]
+                                    val changed = base != null && base != v
+                                    synchronized(sysfsSamples) {
+                                        if (sysfsSamples.size < 600 && (changed || sysfsSamples.none { it.path == p })) {
+                                            sysfsSamples.add(
+                                                SysfsTimelineSample(
+                                                    offsetMs = offsetMs,
+                                                    path = p,
+                                                    value = v,
+                                                    changedFromBaseline = changed,
+                                                )
                                             )
-                                        )
+                                        }
                                     }
                                 }
                             }
                         }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        // Never crash background capture if a sysfs node disappears
                     }
-                    delay(200L)
+                    delay(220L)
                 }
             }
         }
@@ -96,7 +102,7 @@ class DynamicEnrollmentTracer(
 
         val rawOutput = captureHandle?.stopAndCollect()
         captureHandle = null
-        val endIso = Instant.now().toString()
+        val endIso = SuCommandRunner.isoNow()
 
         val postDumpsys = runner.execRoot("dumpsys fingerprint 2>/dev/null", 5_000L).stdout.take(16_000)
 
@@ -125,7 +131,7 @@ class DynamicEnrollmentTracer(
             enrollmentAttempted = enrollmentAttempted,
             enrollmentLaunchMethod = launchMethod,
             enrollmentLaunchSuccess = launchSuccess,
-            captureStartIso = captureStartIso.ifBlank { Instant.now().toString() },
+            captureStartIso = captureStartIso.ifBlank { SuCommandRunner.isoNow() },
             captureEndIso = endIso,
             captureDurationMs = rawOutput?.captureDurationMs ?: 0L,
             inputDevicesRaw = inputDevicesRaw,

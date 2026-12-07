@@ -18,7 +18,7 @@ class ElfAndVintfCollector {
     ): NativeBinariesAndElfAudit {
         val findCmd = """
             find /vendor/bin /vendor/lib /vendor/lib64 /odm/bin /odm/lib /odm/lib64 /system_ext/bin /system_ext/lib64 /system/bin /system/lib64 /apex -maxdepth 4 \
-            \( -iname '*fingerprint*' -o -iname '*biometric*' -o -iname '*fod*' -o -iname '*udfps*' -o -iname '*goodix*' -o -iname '*fpc*' -o -iname '*silead*' -o -iname '*focal*' -o -iname '*egis*' -o -iname '*qfp*' -o -iname '*qsee*' -o -iname '*tee*' \) 2>/dev/null | head -n 160 || true
+            \( -iname '*fingerprint*' -o -iname '*biometric*' -o -iname '*fod*' -o -iname '*udfps*' -o -iname '*goodix*' -o -iname '*fpc*' -o -iname '*silead*' -o -iname '*focal*' -o -iname '*egis*' -o -iname '*qfp*' -o -iname '*qsee*' -o -iname '*tee*' \) 2>/dev/null | head -n 120 || true
         """.trimIndent()
         val t0 = System.currentTimeMillis()
         val findRes = runner.execRoot(findCmd, 10_000L)
@@ -37,32 +37,40 @@ class ElfAndVintfCollector {
         val binaries = mutableListOf<FileMetadataEntry>()
         val libraries = mutableListOf<FileMetadataEntry>()
 
-        // Snapshot available library directories once to resolve DT_NEEDED quickly offline
-        val libIndexRes = runner.execRoot(
-            "ls -1 /vendor/lib64 /vendor/lib64/hw /vendor/lib /vendor/lib/hw /system_ext/lib64 /system/lib64 /system/lib /apex/*/lib64 2>/dev/null || true",
-            8_000L,
-        )
-        val indexedLibDirs = parseLsMultiDir(libIndexRes.stdout)
-
+        // Batch metadata inspection in 1 single su invocation (instead of 120+ separate su processes)
+        val metaMap = batchInspectFileMetadata(runner, paths)
         for (p in paths) {
-            val meta = inspectFileMetadata(runner, p)
+            val meta = metaMap[p] ?: FileMetadataEntry(
+                path = p,
+                partition = StaticSystemCollector.detectPartition(p),
+                sizeBytes = null,
+                permissions = null,
+                selinuxLabel = null,
+                symlinkTarget = null,
+            )
             if (p.endsWith(".so")) libraries.add(meta) else binaries.add(meta)
         }
 
-        // Prioritize fingerprint/biometrics/fod HAL binaries and vendor libs for deep ELF parsing
+        // Pre-index all .so libraries across partitions in ONE find command to avoid per-dep su calls
+        val libIndexRes = runner.execRoot(
+            "find /vendor/lib /vendor/lib64 /odm/lib /odm/lib64 /system_ext/lib64 /system/lib /system/lib64 /apex -maxdepth 3 -name '*.so' 2>/dev/null || true",
+            10_000L,
+        )
+        val indexedSoByName = parseSoPathIndex(libIndexRes.stdout)
+
         val prioritizedForElf = paths
             .filter { p ->
                 val l = p.lowercase()
                 (l.contains("fingerprint") || l.contains("biometrics") || l.contains("fod") || l.contains("goodix") || l.contains("fpc") || l.contains("silead") || l.contains("egis") || l.contains("qfp")) &&
                     (l.endsWith(".so") || l.contains("/bin/"))
             }
-            .take(20)
+            .take(16)
 
         val elfAudits = mutableListOf<ElfBinaryAudit>()
         val missingDepsSummary = mutableListOf<MissingElfDependency>()
 
         for (targetPath in prioritizedForElf) {
-            val bytes = runner.readFileBytesRoot(targetPath, maxBytes = 4 * 1024 * 1024)
+            val bytes = runner.readFileBytesRoot(targetPath, maxBytes = 3 * 1024 * 1024)
             if (bytes == null) {
                 elfAudits.add(
                     ElfBinaryAudit(
@@ -85,7 +93,7 @@ class ElfAndVintfCollector {
             val parsed = ElfParser.parse(bytes)
             val is64 = parsed.elfClass == "ELF64"
             val searchDirs = if (is64) {
-                listOf("/vendor/lib64", "/vendor/lib64/hw", "/system_ext/lib64", "/system/lib64", "/apex/com.android.vndk.v33/lib64", "/apex/com.android.vndk.v34/lib64")
+                listOf("/vendor/lib64", "/vendor/lib64/hw", "/system_ext/lib64", "/system/lib64", "/apex")
             } else {
                 listOf("/vendor/lib", "/vendor/lib/hw", "/system/lib")
             }
@@ -96,13 +104,18 @@ class ElfAndVintfCollector {
             val isVendorBinary = targetPath.startsWith("/vendor") || targetPath.startsWith("/odm")
 
             for (dep in parsed.dtNeeded) {
-                val foundDir = indexedLibDirs.entries.firstOrNull { (_, files) -> dep in files }?.key
-                    ?: findWithRootTest(runner, searchDirs, dep)
-                if (foundDir != null) {
-                    val fullDep = "$foundDir/$dep"
-                    resolved[dep] = fullDep
-                    if (isVendorBinary && fullDep.startsWith("/system/lib") && !dep.startsWith("libc") && !dep.startsWith("libdl") && !dep.startsWith("libm") && !dep.startsWith("liblog")) {
-                        crossWarnings.add("Binaire vendor lié vers $fullDep (risque de barrière linker VNDK sur GSI)")
+                val candidates = indexedSoByName[dep].orEmpty()
+                val preferred = candidates.firstOrNull { path ->
+                    if (is64) path.contains("lib64") else !path.contains("lib64")
+                } ?: candidates.firstOrNull()
+
+                if (preferred != null) {
+                    resolved[dep] = preferred
+                    if (isVendorBinary && preferred.startsWith("/system/lib") &&
+                        !dep.startsWith("libc") && !dep.startsWith("libdl") &&
+                        !dep.startsWith("libm") && !dep.startsWith("liblog")
+                    ) {
+                        crossWarnings.add("Binaire vendor lié vers $preferred (risque de barrière linker VNDK sur GSI)")
                     }
                 } else {
                     missing.add(dep)
@@ -207,32 +220,45 @@ class ElfAndVintfCollector {
         )
     }
 
-    private suspend fun inspectFileMetadata(runner: CommandRunner, path: String): FileMetadataEntry {
-        val q = SuCommandRunner.shellQuote(path)
-        val res = runner.execRoot("ls -ldZ $q 2>/dev/null", 2_500L)
-        val out = res.stdout.trim()
-        val parts = out.split(Regex("\\s+"))
-        val symlink = if (out.contains("->")) out.substringAfter("->").trim() else null
-        return FileMetadataEntry(
-            path = path,
-            partition = StaticSystemCollector.detectPartition(path),
-            sizeBytes = parts.firstOrNull { it.length > 1 && it.all(Char::isDigit) }?.toLongOrNull(),
-            permissions = parts.firstOrNull(),
-            selinuxLabel = parts.firstOrNull { it.contains("u:") },
-            symlinkTarget = symlink,
-        )
-    }
-
-    private suspend fun findWithRootTest(runner: CommandRunner, dirs: List<String>, libName: String): String? {
-        for (d in dirs) {
-            val candidate = "$d/$libName"
-            val check = runner.execRoot("[ -e ${SuCommandRunner.shellQuote(candidate)} ] && echo OK", 1_500L)
-            if (check.stdout.contains("OK")) return d
+    private suspend fun batchInspectFileMetadata(
+        runner: CommandRunner,
+        paths: List<String>,
+    ): Map<String, FileMetadataEntry> {
+        if (paths.isEmpty()) return emptyMap()
+        val result = linkedMapOf<String, FileMetadataEntry>()
+        for (chunk in paths.chunked(40)) {
+            val quotedArgs = chunk.joinToString(" ") { SuCommandRunner.shellQuote(it) }
+            val res = runner.execRoot("ls -ldZ $quotedArgs 2>/dev/null || true", 5_000L)
+            for (line in res.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }) {
+                val symlink = if (line.contains("->")) line.substringAfter("->").trim() else null
+                val leftPart = if (line.contains("->")) line.substringBefore("->").trim() else line
+                val parts = leftPart.split(Regex("\\s+"))
+                val path = parts.lastOrNull() ?: continue
+                result[path] = FileMetadataEntry(
+                    path = path,
+                    partition = StaticSystemCollector.detectPartition(path),
+                    sizeBytes = parts.firstOrNull { it.length > 1 && it.all(Char::isDigit) }?.toLongOrNull(),
+                    permissions = parts.firstOrNull(),
+                    selinuxLabel = parts.firstOrNull { it.contains("u:") },
+                    symlinkTarget = symlink,
+                )
+            }
         }
-        return null
+        return result
     }
 
     companion object {
+        fun parseSoPathIndex(raw: String): Map<String, List<String>> {
+            val map = linkedMapOf<String, MutableList<String>>()
+            for (line in raw.lines()) {
+                val p = line.trim()
+                if (p.isEmpty() || !p.endsWith(".so")) continue
+                val fileName = p.substringAfterLast('/')
+                map.getOrPut(fileName) { mutableListOf() }.add(p)
+            }
+            return map
+        }
+
         fun parseLsMultiDir(raw: String): Map<String, Set<String>> {
             val map = linkedMapOf<String, MutableSet<String>>()
             var currentDir = ""

@@ -6,6 +6,10 @@
     <string name="root_granted">Root accordé (uid=0)</string>
     <string name="root_denied">Root non détecté ou refusé</string>
     <string name="root_checking">Vérification…</string>
+    <string name="storage_status_label">Accès au stockage</string>
+    <string name="storage_granted">Stockage autorisé</string>
+    <string name="storage_denied">Stockage non autorisé</string>
+    <string name="btn_grant_storage">Autoriser</string>
     <string name="rom_type_stock">ROM Stock / Constructeur</string>
     <string name="rom_type_gsi">Image GSI / Treble détectée</string>
     <string name="output_dir_label">Dossier de sortie</string>
@@ -31,6 +35,7 @@
     <string name="label_gsi_patches">Pistes GSI</string>
     <string name="cd_fod_emblem">Emblème du capteur optique FOD Analyzer</string>
     <string name="cd_root_badge">Icône de statut d\'accès root</string>
+    <string name="cd_storage_badge">Icône de statut d\'accès au stockage</string>
     <string name="cd_output_folder">Icône du répertoire de sortie</string>
     <string name="cd_analysis_action">Icône d\'analyse biométrique</string>
 </resources>

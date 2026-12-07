@@ -1,12 +1,20 @@
 package com.example.fod.root
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 data class CommandResult(
@@ -40,7 +48,7 @@ interface CommandRunner {
     suspend fun checkRootAccess(): RootCheckResult
     suspend fun execRoot(command: String, timeoutMs: Long = 10_000L): CommandResult
     suspend fun execShell(command: String, timeoutMs: Long = 8_000L): CommandResult
-    suspend fun readFileBytesRoot(path: String, maxBytes: Int = 4 * 1024 * 1024): ByteArray?
+    suspend fun readFileBytesRoot(path: String, maxBytes: Int = 3 * 1024 * 1024): ByteArray?
     suspend fun startLiveCapture(captureDir: File): LiveCaptureHandle?
     suspend fun exportJsonToSdcard(fileName: String, content: String): ExportFileResult
 }
@@ -89,7 +97,7 @@ class SuCommandRunner(
         )
         val whichResult = execShell("which su 2>/dev/null", timeoutMs = 3_000L)
         val detectedPath = whichResult.stdout.trim().takeIf { it.isNotBlank() }
-            ?: knownSuPaths.firstOrNull { File(it).exists() }
+            ?: knownSuPaths.firstOrNull { runCatching { File(it).exists() }.getOrDefault(false) }
 
         val idRes = execRaw(
             binary = "su",
@@ -120,10 +128,9 @@ class SuCommandRunner(
     override suspend fun readFileBytesRoot(path: String, maxBytes: Int): ByteArray? =
         withContext(Dispatchers.IO) {
             val safePath = shellQuote(path)
-            val startNs = System.nanoTime()
             var process: Process? = null
             try {
-                process = ProcessBuilder("su", "-c", "cat $safePath")
+                process = ProcessBuilder("su", "-c", "head -c $maxBytes $safePath 2>/dev/null")
                     .redirectErrorStream(false)
                     .start()
                 val outStream = ByteArrayOutputStream()
@@ -141,16 +148,12 @@ class SuCommandRunner(
                     process.destroyForcibly()
                     return@withContext null
                 }
-                if (process.exitValue() != 0 && total == 0) {
-                    return@withContext null
-                }
+                if (total == 0) return@withContext null
                 outStream.toByteArray()
             } catch (_: Throwable) {
                 null
             } finally {
-                process?.destroy()
-                @Suppress("UNUSED_VARIABLE")
-                val elapsed = (System.nanoTime() - startNs) / 1_000_000L
+                runCatching { process?.destroy() }
             }
         }
 
@@ -169,7 +172,6 @@ class SuCommandRunner(
                 val geteventPath = shellQuote(geteventFile.absolutePath)
                 val pidPath = shellQuote(pidFile.absolutePath)
 
-                // Launch passive read-only background streams under su, recording child PIDs.
                 val startCmd = """
                     rm -f $pidPath
                     (logcat -v epoch -b main,system,events,kernel,crash -T 1 > $logcatPath 2>&1) &
@@ -201,15 +203,15 @@ class SuCommandRunner(
                             execRaw("su", listOf("-c", stopCmd), timeoutMs = 4_000L)
                             val dmesgPost = execRaw(
                                 "su",
-                                listOf("-c", "dmesg -T 2>/dev/null || dmesg"),
+                                listOf("-c", "dmesg -T 2>/dev/null || dmesg 2>/dev/null"),
                                 timeoutMs = 6_000L,
                             ).stdout
                             val endMs = System.currentTimeMillis()
                             val logText = runCatching {
-                                if (logcatFile.exists()) logcatFile.readText() else ""
+                                if (logcatFile.exists()) readTailText(logcatFile, 512 * 1024) else ""
                             }.getOrDefault("")
                             val eventText = runCatching {
-                                if (geteventFile.exists()) geteventFile.readText() else ""
+                                if (geteventFile.exists()) readTailText(geteventFile, 256 * 1024) else ""
                             }.getOrDefault("")
                             LiveCaptureRawOutput(
                                 logcatRaw = logText,
@@ -231,26 +233,56 @@ class SuCommandRunner(
         val sdcardDirPath = "/sdcard/FODANALYSER"
         val targetPath = "$sdcardDirPath/$fileName"
 
-        // Always stage into app-private directory first (no storage permission needed).
+        // Stage into app-private directory first
         val stagingDir = File(context.filesDir, "fod_staging").apply { mkdirs() }
         val stagingFile = File(stagingDir, fileName)
         stagingFile.writeText(content, Charsets.UTF_8)
 
-        val quotedStaging = shellQuote(stagingFile.absolutePath)
-        val quotedDir = shellQuote(sdcardDirPath)
-        val quotedTarget = shellQuote(targetPath)
+        // 1. If user granted standard/all-files storage access, write directly to external storage
+        if (hasStorageAccess(context)) {
+            val directResult = runCatching {
+                @Suppress("DEPRECATION")
+                val dir = File(Environment.getExternalStorageDirectory(), "FODANALYSER")
+                if (!dir.exists()) dir.mkdirs()
+                val outFile = File(dir, fileName)
+                outFile.writeText(content, Charsets.UTF_8)
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(outFile.absolutePath),
+                    arrayOf("application/json"),
+                    null,
+                )
+                outFile.absolutePath
+            }
+            if (directResult.isSuccess) {
+                return@withContext ExportFileResult(
+                    success = true,
+                    targetPath = targetPath,
+                    usedRoot = false,
+                    error = null,
+                )
+            }
+        }
 
-        // Attempt atomic root copy to /sdcard/FODANALYSER
+        // 2. Root atomic copy across standard /sdcard, /storage/emulated/0, and /data/media/0
+        val quotedStaging = shellQuote(stagingFile.absolutePath)
         val rootCopy = execRaw(
             "su",
             listOf(
                 "-c",
-                "mkdir -p $quotedDir && cp $quotedStaging $quotedTarget && chmod 0664 $quotedTarget",
+                """
+                for base in /storage/emulated/0 /sdcard /data/media/0; do
+                  if [ -d "${'$'}base" ]; then
+                    mkdir -p "${'$'}base/FODANALYSER" && cp $quotedStaging "${'$'}base/FODANALYSER/$fileName" && chmod 0664 "${'$'}base/FODANALYSER/$fileName" && echo "OK:${'$'}base" && exit 0
+                  fi
+                done
+                exit 1
+                """.trimIndent(),
             ),
             timeoutMs = 6_000L,
         )
 
-        if (rootCopy.isSuccess) {
+        if (rootCopy.isSuccess && rootCopy.stdout.contains("OK:")) {
             MediaScannerConnection.scanFile(context, arrayOf(targetPath), arrayOf("application/json"), null)
             return@withContext ExportFileResult(
                 success = true,
@@ -260,36 +292,27 @@ class SuCommandRunner(
             )
         }
 
-        // Fallback: direct JVM write if device allows legacy external storage
-        val directResult = runCatching {
-            @Suppress("DEPRECATION")
-            val dir = File(Environment.getExternalStorageDirectory(), "FODANALYSER")
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            outFile.writeText(content, Charsets.UTF_8)
-            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("application/json"), null)
-            outFile.absolutePath
-        }
-        if (directResult.isSuccess) {
-            return@withContext ExportFileResult(
-                success = true,
-                targetPath = directResult.getOrDefault(targetPath),
-                usedRoot = false,
-                error = null,
-            )
-        }
-
-        // Last resort: save in app external files dir and report exact error for /sdcard/FODANALYSER
+        // 3. Fallback to app-specific external files dir
         val appExtDir = context.getExternalFilesDir("FODANALYSER") ?: context.filesDir
         appExtDir.mkdirs()
         val fallbackFile = File(appExtDir, fileName)
-        fallbackFile.writeText(content, Charsets.UTF_8)
+        runCatching { fallbackFile.writeText(content, Charsets.UTF_8) }
         ExportFileResult(
             success = false,
             targetPath = fallbackFile.absolutePath,
             usedRoot = false,
-            error = "Échec écriture dans $targetPath (copie locale : ${fallbackFile.absolutePath}) : ${rootCopy.stderr.ifBlank { directResult.exceptionOrNull()?.message ?: "permission refusée" }}",
+            error = "Échec écriture dans $targetPath (copie locale : ${fallbackFile.absolutePath}) : ${rootCopy.stderr.ifBlank { "autorisation stockage requise" }}",
         )
+    }
+
+    private fun readTailText(file: File, maxBytes: Int): String {
+        val len = file.length()
+        if (len <= maxBytes) return file.readText(Charsets.UTF_8)
+        file.inputStream().use { ins ->
+            val skip = (len - maxBytes).coerceAtLeast(0L)
+            ins.skip(skip)
+            return ins.readBytes().toString(Charsets.UTF_8)
+        }
     }
 
     private fun execRaw(
@@ -304,23 +327,27 @@ class SuCommandRunner(
             val stdoutBuilder = StringBuilder()
             val stderrBuilder = StringBuilder()
             val outThread = Thread {
-                process.inputStream.bufferedReader().use { reader ->
-                    val buf = CharArray(4096)
-                    var read: Int
-                    while (reader.read(buf).also { read = it } != -1) {
-                        if (stdoutBuilder.length < MAX_OUTPUT_CHARS) {
-                            stdoutBuilder.append(buf, 0, minOf(read, MAX_OUTPUT_CHARS - stdoutBuilder.length))
+                runCatching {
+                    process.inputStream.bufferedReader().use { reader ->
+                        val buf = CharArray(4096)
+                        var read: Int
+                        while (reader.read(buf).also { read = it } != -1) {
+                            if (stdoutBuilder.length < MAX_OUTPUT_CHARS) {
+                                stdoutBuilder.append(buf, 0, minOf(read, MAX_OUTPUT_CHARS - stdoutBuilder.length))
+                            }
                         }
                     }
                 }
             }
             val errThread = Thread {
-                process.errorStream.bufferedReader().use { reader ->
-                    val buf = CharArray(2048)
-                    var read: Int
-                    while (reader.read(buf).also { read = it } != -1) {
-                        if (stderrBuilder.length < MAX_ERROR_CHARS) {
-                            stderrBuilder.append(buf, 0, minOf(read, MAX_ERROR_CHARS - stderrBuilder.length))
+                runCatching {
+                    process.errorStream.bufferedReader().use { reader ->
+                        val buf = CharArray(2048)
+                        var read: Int
+                        while (reader.read(buf).also { read = it } != -1) {
+                            if (stderrBuilder.length < MAX_ERROR_CHARS) {
+                                stderrBuilder.append(buf, 0, minOf(read, MAX_ERROR_CHARS - stderrBuilder.length))
+                            }
                         }
                     }
                 }
@@ -331,8 +358,8 @@ class SuCommandRunner(
             if (!finished) {
                 process.destroyForcibly()
             }
-            outThread.join(500L)
-            errThread.join(500L)
+            outThread.join(400L)
+            errThread.join(400L)
             val durationMs = (System.nanoTime() - startNs) / 1_000_000L
             CommandResult(
                 exitCode = if (finished) process.exitValue() else -1,
@@ -351,16 +378,33 @@ class SuCommandRunner(
                 timedOut = false,
             )
         } finally {
-            process?.destroy()
+            runCatching { process?.destroy() }
         }
     }
 
     companion object {
-        private const val MAX_OUTPUT_CHARS = 2_000_000
-        private const val MAX_ERROR_CHARS = 64_000
+        private const val MAX_OUTPUT_CHARS = 512_000
+        private const val MAX_ERROR_CHARS = 32_000
 
         fun shellQuote(value: String): String {
             return "'" + value.replace("'", "'\"'\"'") + "'"
+        }
+
+        fun hasStorageAccess(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        fun isoNow(): String {
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
+            return sdf.format(Date())
         }
     }
 }

@@ -14,7 +14,7 @@ import com.example.fod.model.InaccessibleItem
 import com.example.fod.model.RankedHypothesis
 import com.example.fod.model.TimelineEvent
 import com.example.fod.model.VerifiedFact
-import java.time.Instant
+import com.example.fod.root.SuCommandRunner
 
 /**
  * Deterministic 100% offline causal inference engine for FOD / UDFPS diagnostics.
@@ -426,7 +426,7 @@ class FodCausalAnalyzer {
 
         return FodDiagnosticReport(
             metadata = DiagnosticMetadata(
-                generatedAtIso = Instant.now().toString(),
+                generatedAtIso = SuCommandRunner.isoNow(),
                 systemAnalysisSchemaVersion = analysis.schemaVersion,
                 deviceModel = "${analysis.metadata.deviceManufacturer} ${analysis.metadata.deviceModel}",
                 androidRelease = analysis.metadata.androidRelease,
