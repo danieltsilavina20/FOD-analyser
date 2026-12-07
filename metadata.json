@@ -1,0 +1,6 @@
+{
+  "name": "FOD Analyzer",
+  "description": "Diagnostic passif hors-ligne du mécanisme FOD/UDFPS sous root avec audit binaire ELF/VINTF, capture d'enrôlement en temps réel et export JSON.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

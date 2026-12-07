@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FOD Analyzer</string>
+    <string name="hero_subtitle">Audit passif hors-ligne du mécanisme FOD / UDFPS en lecture seule</string>
+    <string name="root_status_label">Accès Root</string>
+    <string name="root_granted">Root accordé (uid=0)</string>
+    <string name="root_denied">Root non détecté ou refusé</string>
+    <string name="root_checking">Vérification…</string>
+    <string name="rom_type_stock">ROM Stock / Constructeur</string>
+    <string name="rom_type_gsi">Image GSI / Treble détectée</string>
+    <string name="output_dir_label">Dossier de sortie</string>
+    <string name="output_dir_path">/sdcard/FODANALYSER</string>
+    <string name="btn_start_analysis">Lancer l\'analyse FOD</string>
+    <string name="btn_retry_analysis">Relancer l\'analyse</string>
+    <string name="btn_finish_capture">Terminer la capture et générer les JSON</string>
+    <string name="btn_recheck_root">Revérifier Root</string>
+    <string name="phase_static_title">Collecte statique &amp; Audit ELF/VINTF</string>
+    <string name="phase_live_title">Capture dynamique d\'enrôlement en cours</string>
+    <string name="phase_live_desc">Effectuez une tentative réelle d\'enregistrement d\'empreinte dans les paramètres système (succès ou échec), puis revenez ici ou appuyez sur Terminer.</string>
+    <string name="phase_correlating_title">Corrélation causale &amp; export JSON</string>
+    <string name="popup_enroll_title">Enrôlement d\'empreinte requis</string>
+    <string name="popup_enroll_body">L\'audit statique est terminé.\n\nAppuyez sur « Ouvrir l\'enrôlement » pour lancer l\'écran système d\'enregistrement d\'empreinte. Pendant votre tentative réelle (pose du doigt sur la zone FOD, succès ou échec), FOD Analyzer enregistrera en arrière-plan les logs, événements tactiles, état HBM/Display, Binder et HAL.</string>
+    <string name="popup_enroll_confirm">Ouvrir l\'enrôlement</string>
+    <string name="popup_enroll_skip">Finaliser sans enrôlement</string>
+    <string name="result_title">Diagnostic terminé</string>
+    <string name="result_files_saved">2 fichiers JSON exportés dans /sdcard/FODANALYSER</string>
+    <string name="label_first_breakpoint">Premier point de rupture</string>
+    <string name="label_verified_facts">Faits vérifiés</string>
+    <string name="label_hypotheses">Hypothèses</string>
+    <string name="label_inaccessible">Inaccessibles</string>
+    <string name="label_gsi_patches">Pistes GSI</string>
+    <string name="cd_fod_emblem">Emblème du capteur optique FOD Analyzer</string>
+    <string name="cd_root_badge">Icône de statut d\'accès root</string>
+    <string name="cd_output_folder">Icône du répertoire de sortie</string>
+    <string name="cd_analysis_action">Icône d\'analyse biométrique</string>
+</resources>

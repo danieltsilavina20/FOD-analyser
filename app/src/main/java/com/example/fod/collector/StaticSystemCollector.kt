@@ -1,0 +1,619 @@
+package com.example.fod.collector
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.util.DisplayMetrics
+import android.view.Display
+import androidx.core.hardware.fingerprint.FingerprintManagerCompat
+import com.example.fod.model.AidlServiceEntry
+import com.example.fod.model.AnalysisMetadata
+import com.example.fod.model.CollectorExecutionEntry
+import com.example.fod.model.ConfigFileExcerpt
+import com.example.fod.model.DisplayHbmPowerAndAodInventory
+import com.example.fod.model.HalInterfaceEntry
+import com.example.fod.model.HalVintfAndBinderInventory
+import com.example.fod.model.NativeBinariesAndElfAudit
+import com.example.fod.model.PackageEntry
+import com.example.fod.model.PackagesOverlaysAndInitRc
+import com.example.fod.model.ProcessEntry
+import com.example.fod.model.SelinuxAndPermissionsInventory
+import com.example.fod.model.SysfsNodeSnapshot
+import com.example.fod.model.SystemPropertiesInventory
+import com.example.fod.model.UdfpsAndSensorConfig
+import com.example.fod.model.UdfpsLocationEntry
+import com.example.fod.model.VintfFileContent
+import com.example.fod.root.CommandResult
+import com.example.fod.root.CommandRunner
+import com.example.fod.root.RootCheckResult
+import java.time.Instant
+
+data class StaticAuditSnapshot(
+    val metadata: AnalysisMetadata,
+    val systemProperties: SystemPropertiesInventory,
+    val udfpsAndSensor: UdfpsAndSensorConfig,
+    val halVintfBinder: HalVintfAndBinderInventory,
+    val nativeBinariesElf: NativeBinariesAndElfAudit,
+    val packagesOverlaysInit: PackagesOverlaysAndInitRc,
+    val selinuxPermissions: SelinuxAndPermissionsInventory,
+    val displayHbmPowerAod: DisplayHbmPowerAndAodInventory,
+    val discoveredHbmNodePaths: List<String>,
+    val hbmBaselines: Map<String, String>,
+    val dmesgBaseline: String,
+    val collectorLog: List<CollectorExecutionEntry>,
+)
+
+class StaticSystemCollector(
+    private val context: Context,
+    private val runner: CommandRunner,
+    private val elfAndVintfCollector: ElfAndVintfCollector,
+) {
+    suspend fun collectAll(
+        rootCheck: RootCheckResult,
+        onProgress: (stepName: String, progress: Float) -> Unit,
+    ): StaticAuditSnapshot {
+        val log = mutableListOf<CollectorExecutionEntry>()
+        val startMs = System.currentTimeMillis()
+
+        onProgress("Lecture des propriétés système & détection GSI…", 0.12f)
+        val propsResult = runTracked(log, "getprop_all", "getprop") {
+            runner.execRoot("getprop", 8_000L)
+        }
+        val allProps = parseGetprop(propsResult.stdout)
+        val metadata = buildMetadata(rootCheck, allProps, startMs)
+        val propInventory = categorizeProperties(allProps)
+
+        onProgress("Analyse UDFPS, BiometricService & FingerprintService…", 0.28f)
+        val udfpsConfig = collectUdfpsAndSensor(log)
+
+        onProgress("Inspection HAL HIDL/AIDL, VINTF & Binder…", 0.44f)
+        val halVintf = collectHalVintfAndBinder(log)
+
+        onProgress("Audit binaire ELF & dépendances constructeur…", 0.62f)
+        val elfAudit = elfAndVintfCollector.collectNativeBinariesAndElf(runner, log)
+
+        onProgress("Analyse APK, overlays RRO, XML & init.rc…", 0.76f)
+        val pkgOverlaysInit = collectPackagesOverlaysAndInit(log)
+
+        onProgress("Inspection SELinux, permissions & nœuds dev/sysfs…", 0.88f)
+        val selinuxPerms = elfAndVintfCollector.collectSelinuxAndPermissions(runner, log)
+
+        onProgress("Cartographie Display HAL, HBM, Power, AOD & Doze…", 0.96f)
+        val (displayHbm, hbmPaths, hbmBaselines) = collectDisplayHbmPowerAod(log)
+
+        val dmesgPre = runTracked(log, "dmesg_baseline", "dmesg -T || dmesg") {
+            runner.execRoot("dmesg -T 2>/dev/null || dmesg", 6_000L)
+        }
+
+        val totalDuration = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+        return StaticAuditSnapshot(
+            metadata = metadata.copy(analysisDurationMs = totalDuration),
+            systemProperties = propInventory,
+            udfpsAndSensor = udfpsConfig,
+            halVintfBinder = halVintf,
+            nativeBinariesElf = elfAudit,
+            packagesOverlaysInit = pkgOverlaysInit,
+            selinuxPermissions = selinuxPerms,
+            displayHbmPowerAod = displayHbm,
+            discoveredHbmNodePaths = hbmPaths,
+            hbmBaselines = hbmBaselines,
+            dmesgBaseline = dmesgPre.stdout,
+            collectorLog = log,
+        )
+    }
+
+    private fun buildMetadata(
+        rootCheck: RootCheckResult,
+        props: Map<String, String>,
+        startMs: Long,
+    ): AnalysisMetadata {
+        val pkgInfo = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }.getOrNull()
+        val versionName = pkgInfo?.versionName ?: "1.0"
+        val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            pkgInfo?.longVersionCode ?: 1L
+        } else {
+            @Suppress("DEPRECATION")
+            (pkgInfo?.versionCode ?: 1).toLong()
+        }
+
+        val sysFp = props["ro.system.build.fingerprint"] ?: Build.FINGERPRINT
+        val vendorFp = props["ro.vendor.build.fingerprint"]
+        val sysName = (props["ro.product.system.name"] ?: "").lowercase()
+        val sysModel = (props["ro.product.system.model"] ?: "").lowercase()
+        val gsiIndicators = mutableListOf<String>()
+        if (sysName.contains("gsi") || sysName.contains("treble") || sysName.contains("aosp")) {
+            gsiIndicators.add("ro.product.system.name=$sysName")
+        }
+        if (sysModel.contains("gsi") || sysModel.contains("treble")) {
+            gsiIndicators.add("ro.product.system.model=$sysModel")
+        }
+        if (!vendorFp.isNullOrBlank() && vendorFp != sysFp) {
+            gsiIndicators.add("system_vendor_fingerprint_mismatch")
+        }
+        if (props.keys.any { it.startsWith("persist.sys.phh.") || it.startsWith("ro.phh.") }) {
+            gsiIndicators.add("phh_treble_properties_present")
+        }
+
+        return AnalysisMetadata(
+            generatedAtIso = Instant.now().toString(),
+            analysisDurationMs = System.currentTimeMillis() - startMs,
+            appVersionName = versionName,
+            appVersionCode = versionCode,
+            rootGranted = rootCheck.granted,
+            rootIdOutput = rootCheck.idOutput,
+            suBinaryPath = rootCheck.suPath,
+            deviceManufacturer = Build.MANUFACTURER,
+            deviceModel = Build.MODEL,
+            deviceCodename = Build.DEVICE,
+            socPlatform = props["ro.board.platform"] ?: props["ro.hardware"] ?: Build.HARDWARE,
+            androidRelease = Build.VERSION.RELEASE ?: "unknown",
+            androidSdk = Build.VERSION.SDK_INT,
+            securityPatch = Build.VERSION.SECURITY_PATCH,
+            buildFingerprint = sysFp,
+            vendorBuildFingerprint = vendorFp,
+            kernelVersion = props["ro.kernel.version"] ?: System.getProperty("os.version") ?: "unknown",
+            supportedAbis = Build.SUPPORTED_ABIS.toList(),
+            isGsiDetected = gsiIndicators.isNotEmpty(),
+            gsiIndicators = gsiIndicators,
+            trebleEnabled = props["ro.treble.enabled"]?.equals("true", ignoreCase = true) == true,
+            vndkVersion = props["ro.vndk.version"],
+        )
+    }
+
+    private fun categorizeProperties(allProps: Map<String, String>): SystemPropertiesInventory {
+        val biometric = sortedMapOf<String, String>()
+        val fingerprint = sortedMapOf<String, String>()
+        val fodUdfps = sortedMapOf<String, String>()
+        val displayHbm = sortedMapOf<String, String>()
+        val aodDoze = sortedMapOf<String, String>()
+        val vendorTreble = sortedMapOf<String, String>()
+        val tee = sortedMapOf<String, String>()
+
+        var matched = 0
+        for ((k, v) in allProps) {
+            val kl = k.lowercase()
+            var any = false
+            if (kl.contains("biometric")) { biometric[k] = v; any = true }
+            if (kl.contains("fingerprint") || kl.contains("fp.") || kl.contains(".fp")) { fingerprint[k] = v; any = true }
+            if (kl.contains("fod") || kl.contains("udfps") || kl.contains("optical") || kl.contains("ultrasonic") || kl.contains("goodix") || kl.contains("fpc") || kl.contains("silead")) {
+                fodUdfps[k] = v; any = true
+            }
+            if (kl.contains("hbm") || kl.contains("display") || kl.contains("brightness") || kl.contains("sf.") || kl.contains("surfaceflinger") || kl.contains("oled") || kl.contains("panel")) {
+                displayHbm[k] = v; any = true
+            }
+            if (kl.contains("aod") || kl.contains("doze") || kl.contains("ambient")) {
+                aodDoze[k] = v; any = true
+            }
+            if (kl.contains("treble") || kl.contains("vndk") || kl.contains("phh") || kl.contains("gsi") || kl.contains("ro.vendor.") || kl.contains("ro.product.vendor")) {
+                vendorTreble[k] = v; any = true
+            }
+            if (kl.contains("tee") || kl.contains("trusty") || kl.contains("qsee") || kl.contains("keymaster") || kl.contains("gatekeeper") || kl.contains("weaver")) {
+                tee[k] = v; any = true
+            }
+            if (any) matched++
+        }
+        return SystemPropertiesInventory(
+            biometricProps = biometric,
+            fingerprintProps = fingerprint,
+            fodUdfpsProps = fodUdfps,
+            displayHbmProps = displayHbm,
+            aodDozeProps = aodDoze,
+            vendorTrebleProps = vendorTreble,
+            teeProps = tee,
+            matchedRawCount = matched,
+        )
+    }
+
+    private suspend fun collectUdfpsAndSensor(log: MutableList<CollectorExecutionEntry>): UdfpsAndSensorConfig {
+        val pm = context.packageManager
+        val hasFpFeature = pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT)
+        val hasBioFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            pm.hasSystemFeature("android.hardware.biometrics.face") || hasFpFeature
+        } else {
+            hasFpFeature
+        }
+        val fpCompat = runCatching {
+            val mgr = FingerprintManagerCompat.from(context)
+            "hardwareDetected=${mgr.isHardwareDetected}, hasEnrolled=${mgr.hasEnrolledFingerprints()}"
+        }.getOrElse { "unavailable:${it.message}" }
+
+        val dumpsysFp = runTracked(log, "dumpsys_fingerprint", "dumpsys fingerprint") {
+            runner.execRoot("dumpsys fingerprint", 8_000L)
+        }
+        val dumpsysBio = runTracked(log, "dumpsys_biometric", "dumpsys biometric") {
+            runner.execRoot("dumpsys biometric", 8_000L)
+        }
+        val overlayDumpSysUi = runTracked(log, "overlay_dump_systemui", "cmd overlay dump com.android.systemui") {
+            runner.execRoot("cmd overlay dump com.android.systemui", 6_000L)
+        }
+        val overlayDumpFw = runTracked(log, "overlay_dump_android", "cmd overlay dump android") {
+            runner.execRoot("cmd overlay dump android", 6_000L)
+        }
+
+        val combined = dumpsysFp.stdout + "\n" + dumpsysBio.stdout
+        val locations = parseUdfpsLocations(combined)
+        val fwConfigs = extractUdfpsKeyLines(overlayDumpFw.stdout)
+        val sysUiConfigs = extractUdfpsKeyLines(overlayDumpSysUi.stdout)
+
+        val lower = combined.lowercase()
+        val sensorType = when {
+            lower.contains("udfps_optical") || lower.contains("optical") -> "UDFPS_OPTICAL"
+            lower.contains("udfps_ultrasonic") || lower.contains("ultrasonic") -> "UDFPS_ULTRASONIC"
+            lower.contains("udfps") || locations.isNotEmpty() -> "UDFPS_GENERIC"
+            lower.contains("power_button") || lower.contains("side") -> "SIDE_CAPACITIVE"
+            lower.contains("rear") -> "REAR_CAPACITIVE"
+            hasFpFeature -> "UNKNOWN_FINGERPRINT"
+            else -> "NONE_DETECTED"
+        }
+
+        return UdfpsAndSensorConfig(
+            biometricManagerStatus = fpCompat,
+            hasFingerprintFeature = hasFpFeature,
+            hasBiometricsFeature = hasBioFeature,
+            sensorTypeInferred = sensorType,
+            udfpsSensorLocations = locations,
+            frameworkResUdfpsConfigs = fwConfigs,
+            systemUiUdfpsConfigs = sysUiConfigs,
+            dumpsysFingerprintRaw = dumpsysFp.stdout.take(40_000),
+            dumpsysBiometricRaw = dumpsysBio.stdout.take(40_000),
+        )
+    }
+
+    private suspend fun collectHalVintfAndBinder(log: MutableList<CollectorExecutionEntry>): HalVintfAndBinderInventory {
+        val lshalRes = runTracked(log, "lshal_biometric_display", "lshal | grep -iE 'biometrics|fingerprint|display|composer|allocator|mapper|tee|qsee|goodix|fpc'") {
+            runner.execRoot("lshal 2>/dev/null | grep -iE 'biometrics|fingerprint|display|composer|allocator|mapper|tee|qsee|goodix|fpc' || true", 8_000L)
+        }
+        val aidlRes = runTracked(log, "service_list_matched", "service list | grep -iE 'fingerprint|biometric|display|surfaceflinger|power|window|aod|fod'") {
+            runner.execRoot("service list 2>/dev/null | grep -iE 'fingerprint|biometric|display|surfaceflinger|power|window|aod|fod' || true", 8_000L)
+        }
+        val psRes = runTracked(log, "ps_biometric_display", "ps -AZ | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer|tee|goodix|fpc|silead|egis|qfp|fod'") {
+            runner.execRoot("ps -AZ 2>/dev/null | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer|tee|goodix|fpc|silead|egis|qfp|fod' || ps -ef | grep -iE 'fingerprint|biometric|systemui|surfaceflinger|composer' || true", 8_000L)
+        }
+
+        val vintfFiles = mutableListOf<VintfFileContent>()
+        val vintfFind = runTracked(log, "vintf_files_find", "find /vendor/etc/vintf /system_ext/etc/vintf /system/etc/vintf /odm/etc/vintf -type f") {
+            runner.execRoot("find /vendor/etc/vintf /system_ext/etc/vintf /system/etc/vintf /odm/etc/vintf -type f 2>/dev/null || true", 6_000L)
+        }
+        for (path in vintfFind.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.take(24)) {
+            val contentRes = runner.execRoot("cat ${com.example.fod.root.SuCommandRunner.shellQuote(path)} 2>/dev/null", 4_000L)
+            if (contentRes.isSuccess && contentRes.stdout.isNotBlank()) {
+                val snippets = contentRes.stdout.lines()
+                    .filter { l ->
+                        val ll = l.lowercase()
+                        ll.contains("fingerprint") || ll.contains("biometrics") || ll.contains("composer") || ll.contains("display") || ll.contains("fod")
+                    }
+                    .take(40)
+                if (snippets.isNotEmpty() || path.contains("manifest")) {
+                    vintfFiles.add(
+                        VintfFileContent(
+                            path = path,
+                            partition = detectPartition(path),
+                            matchedXmlSnippets = snippets,
+                            rawExcerpt = contentRes.stdout.take(8_000),
+                        )
+                    )
+                }
+            }
+        }
+
+        val hidlList = lshalRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { line ->
+            val parts = line.split(Regex("\\s+")).filter { it.isNotBlank() }
+            HalInterfaceEntry(
+                interfaceName = parts.firstOrNull() ?: line,
+                transport = parts.getOrNull(1) ?: "unknown",
+                status = parts.getOrNull(2) ?: "unknown",
+                pid = parts.firstOrNull { it.all(Char::isDigit) },
+                rawLine = line,
+            )
+        }
+
+        val aidlMatchedLines = aidlRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val aidlEntries = aidlMatchedLines.map { line ->
+            val svc = line.substringAfter('\t').substringBefore(':').trim().ifBlank { line }
+            AidlServiceEntry(serviceName = svc, rawLine = line)
+        }
+
+        val processes = psRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { line ->
+            val parts = line.split(Regex("\\s+"))
+            if (parts.size >= 6 && parts[0].contains(":")) {
+                ProcessEntry(
+                    uid = parts.getOrNull(1) ?: "",
+                    pid = parts.getOrNull(2) ?: "",
+                    ppid = parts.getOrNull(3) ?: "",
+                    selinuxContext = parts.getOrNull(0),
+                    processName = parts.last(),
+                )
+            } else {
+                ProcessEntry(
+                    uid = parts.getOrNull(0) ?: "",
+                    pid = parts.getOrNull(1) ?: "",
+                    ppid = parts.getOrNull(2) ?: "",
+                    selinuxContext = null,
+                    processName = parts.lastOrNull() ?: line,
+                )
+            }
+        }
+
+        return HalVintfAndBinderInventory(
+            hidlInterfaces = hidlList,
+            aidlServices = aidlEntries,
+            vintfFiles = vintfFiles,
+            biometricAndDisplayProcesses = processes,
+            binderServiceListMatched = aidlMatchedLines,
+        )
+    }
+
+    private suspend fun collectPackagesOverlaysAndInit(log: MutableList<CollectorExecutionEntry>): PackagesOverlaysAndInitRc {
+        val pkgRes = runTracked(log, "pm_packages_biometric", "pm list packages -f | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee'") {
+            runner.execRoot("pm list packages -f 2>/dev/null | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee' || true", 8_000L)
+        }
+        val packages = mutableListOf<PackageEntry>()
+        for (line in pkgRes.stdout.lines().map { it.trim() }.filter { it.startsWith("package:") }.take(30)) {
+            val body = line.removePrefix("package:")
+            val eqIdx = body.lastIndexOf('=')
+            val apkPath = if (eqIdx > 0) body.substring(0, eqIdx) else null
+            val pkgName = if (eqIdx > 0) body.substring(eqIdx + 1) else body
+            packages.add(
+                PackageEntry(
+                    packageName = pkgName,
+                    apkPath = apkPath,
+                    versionName = null,
+                    versionCode = null,
+                    isSystem = apkPath?.let { it.startsWith("/system") || it.startsWith("/vendor") || it.startsWith("/product") || it.startsWith("/system_ext") || it.startsWith("/apex") } == true,
+                    isPrivileged = apkPath?.contains("priv-app") == true,
+                )
+            )
+        }
+
+        val overlayRes = runTracked(log, "cmd_overlay_list", "cmd overlay list") {
+            runner.execRoot("cmd overlay list 2>/dev/null || true", 6_000L)
+        }
+        val overlayMatched = overlayRes.stdout.lines()
+            .map { it.trim() }
+            .filter { l ->
+                val ll = l.lowercase()
+                ll.contains("fod") || ll.contains("udfps") || ll.contains("fingerprint") || ll.contains("biometric") || ll.contains("systemui") || ll.contains("treble") || ll.contains("overlay")
+            }
+            .take(120)
+
+        val xmlFind = runTracked(log, "find_fod_xml", "find /vendor/etc /odm/etc /system_ext/etc /system/etc /product/etc -name '*.xml'") {
+            runner.execRoot("grep -rilE 'udfps|fod|fingerprint|biometrics' /vendor/etc /odm/etc /system_ext/etc /product/etc 2>/dev/null | head -n 30 || true", 8_000L)
+        }
+        val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 20)
+
+        val initFind = runTracked(log, "find_init_rc", "grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /*/etc/init") {
+            runner.execRoot("grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /vendor/etc/init /odm/etc/init /system/etc/init /system_ext/etc/init 2>/dev/null | head -n 30 || true", 8_000L)
+        }
+        val initConfigs = readConfigExcerpts(initFind.stdout, maxFiles = 20)
+
+        return PackagesOverlaysAndInitRc(
+            biometricRelatedPackages = packages,
+            overlayListMatched = overlayMatched,
+            fodXmlFiles = xmlConfigs,
+            initRcFiles = initConfigs,
+        )
+    }
+
+    private suspend fun readConfigExcerpts(pathListRaw: String, maxFiles: Int): List<ConfigFileExcerpt> {
+        val result = mutableListOf<ConfigFileExcerpt>()
+        val paths = pathListRaw.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct().take(maxFiles)
+        for (p in paths) {
+            val catRes = runner.execRoot("cat ${com.example.fod.root.SuCommandRunner.shellQuote(p)} 2>/dev/null", 4_000L)
+            if (catRes.isSuccess && catRes.stdout.isNotBlank()) {
+                val matched = catRes.stdout.lines()
+                    .filter { line ->
+                        val l = line.lowercase()
+                        l.contains("fod") || l.contains("udfps") || l.contains("fingerprint") || l.contains("biometric") || l.contains("hbm") || l.contains("service ") || l.contains("chown") || l.contains("chmod")
+                    }
+                    .take(50)
+                result.add(
+                    ConfigFileExcerpt(
+                        path = p,
+                        partition = detectPartition(p),
+                        matchedLines = matched,
+                        rawContentExcerpt = catRes.stdout.take(6_000),
+                    )
+                )
+            }
+        }
+        return result
+    }
+
+    private suspend fun collectDisplayHbmPowerAod(
+        log: MutableList<CollectorExecutionEntry>,
+    ): Triple<DisplayHbmPowerAndAodInventory, List<String>, Map<String, String>> {
+        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        @Suppress("DEPRECATION")
+        val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        display?.getRealMetrics(metrics)
+        val resolution = "${metrics.widthPixels}x${metrics.heightPixels}"
+        val densityDpi = metrics.densityDpi
+        val refreshRate = display?.refreshRate ?: 60f
+
+        val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find /sys -maxdepth 5 matching hbm/fod/lhbm/dimlayer/notify_fppress") {
+            runner.execRoot(
+                "find /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' \\) 2>/dev/null | head -n 60 || true",
+                8_000L,
+            )
+        }
+        val hbmPaths = findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        val hbmNodes = mutableListOf<SysfsNodeSnapshot>()
+        val hbmBaselines = linkedMapOf<String, String>()
+        for (path in hbmPaths.take(40)) {
+            val snap = readSysfsSnapshot(path)
+            hbmNodes.add(snap)
+            if (snap.readable && snap.value != null) {
+                hbmBaselines[path] = snap.value
+            }
+        }
+
+        val findBacklight = runTracked(log, "find_backlight_sysfs", "find /sys/class/backlight -maxdepth 3") {
+            runner.execRoot("find /sys/class/backlight -maxdepth 3 \\( -name 'brightness' -o -name 'max_brightness' -o -name 'actual_brightness' \\) 2>/dev/null | head -n 20 || true", 5_000L)
+        }
+        val backlightNodes = findBacklight.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { p ->
+            val snap = readSysfsSnapshot(p)
+            if (snap.readable && snap.value != null && p.endsWith("/brightness")) {
+                hbmBaselines[p] = snap.value
+            }
+            snap
+        }
+
+        val findDrm = runTracked(log, "find_drm_sysfs", "find /sys/class/drm -maxdepth 3") {
+            runner.execRoot("find /sys/class/drm -maxdepth 3 \\( -name 'status' -o -name 'enabled' -o -iname '*hbm*' -o -iname '*aod*' \\) 2>/dev/null | head -n 20 || true", 5_000L)
+        }
+        val drmNodes = findDrm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { readSysfsSnapshot(it) }
+
+        val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' || true"
+        val aodRes = runTracked(log, "settings_aod_doze", aodCmd) { runner.execRoot(aodCmd, 5_000L) }
+        val aodMap = aodRes.stdout.lines().mapNotNull { line ->
+            val idx = line.indexOf('=')
+            if (idx > 0) line.substring(0, idx).trim() to line.substring(idx + 1).trim() else null
+        }.toMap()
+
+        val dumpsysDisplay = runTracked(log, "dumpsys_display", "dumpsys display") {
+            runner.execRoot("dumpsys display 2>/dev/null | head -n 250", 6_000L)
+        }
+        val dumpsysSf = runTracked(log, "dumpsys_surfaceflinger", "dumpsys SurfaceFlinger") {
+            runner.execRoot("dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hbm|fod|udfps|layer|brightness|hdr|display|refresh' | head -n 120 || true", 6_000L)
+        }
+        val dumpsysPower = runTracked(log, "dumpsys_power", "dumpsys power") {
+            runner.execRoot("dumpsys power 2>/dev/null | grep -iE 'doze|wakefulness|dream|aod|screen|brightness' | head -n 100 || true", 6_000L)
+        }
+
+        val monitoredPaths = (hbmBaselines.keys + backlightNodes.filter { it.path.endsWith("/brightness") }.map { it.path }).distinct()
+
+        return Triple(
+            DisplayHbmPowerAndAodInventory(
+                screenResolutionPx = resolution,
+                screenDensityDpi = densityDpi,
+                refreshRateHz = refreshRate,
+                hbmAndFodSysfsNodes = hbmNodes,
+                backlightNodes = backlightNodes,
+                drmDisplayNodes = drmNodes,
+                aodAndDozeSettings = aodMap,
+                dumpsysDisplayExcerpt = dumpsysDisplay.stdout.take(16_000),
+                dumpsysSurfaceFlingerExcerpt = dumpsysSf.stdout.take(12_000),
+                dumpsysPowerExcerpt = dumpsysPower.stdout.take(10_000),
+            ),
+            monitoredPaths,
+            hbmBaselines,
+        )
+    }
+
+    private suspend fun readSysfsSnapshot(path: String): SysfsNodeSnapshot {
+        val q = com.example.fod.root.SuCommandRunner.shellQuote(path)
+        val lsRes = runner.execRoot("ls -ldZ $q 2>/dev/null", 3_000L)
+        val lsParts = lsRes.stdout.trim().split(Regex("\\s+"))
+        val perms = lsParts.firstOrNull()
+        val label = lsParts.firstOrNull { it.contains("u:") }
+        val catRes = runner.execRoot("cat $q 2>&1", 3_000L)
+        val readable = catRes.isSuccess && !catRes.stdout.contains("Permission denied", ignoreCase = true)
+        return SysfsNodeSnapshot(
+            path = path,
+            readable = readable,
+            value = if (readable) catRes.stdout.trim().take(500) else null,
+            permissions = perms,
+            selinuxLabel = label,
+            error = if (!readable) catRes.stdout.ifBlank { catRes.stderr }.trim().take(300) else null,
+        )
+    }
+
+    private suspend fun runTracked(
+        log: MutableList<CollectorExecutionEntry>,
+        collectorId: String,
+        commandDesc: String,
+        block: suspend () -> CommandResult,
+    ): CommandResult {
+        val res = block()
+        val status = when {
+            res.timedOut -> "PARTIAL"
+            res.isSuccess && res.stdout.isNotBlank() -> "VERIFIED"
+            res.isSuccess -> "PARTIAL"
+            else -> "INACCESSIBLE"
+        }
+        val note = when {
+            res.timedOut -> "Timeout lors de l'exécution"
+            res.stderr.isNotBlank() -> res.stderr.take(250)
+            res.stdout.isBlank() -> "Sortie vide"
+            else -> null
+        }
+        log.add(
+            CollectorExecutionEntry(
+                collectorId = collectorId,
+                status = status,
+                commandOrSource = commandDesc,
+                durationMs = res.durationMs,
+                exitCode = res.exitCode,
+                note = note,
+            )
+        )
+        return res
+    }
+
+    companion object {
+        fun parseGetprop(raw: String): Map<String, String> {
+            val map = linkedMapOf<String, String>()
+            val regex = Regex("""^\[([^\]]+)\]: \[(.*)]$""")
+            for (line in raw.lines()) {
+                val match = regex.matchEntire(line.trim()) ?: continue
+                map[match.groupValues[1]] = match.groupValues[2]
+            }
+            return map
+        }
+
+        fun parseUdfpsLocations(raw: String): List<UdfpsLocationEntry> {
+            val entries = mutableListOf<UdfpsLocationEntry>()
+            val coordRegex = Regex("""(\d+)\s*,\s*(\d+)\s*,\s*(\d+)""")
+            for (line in raw.lines()) {
+                val l = line.trim()
+                if (l.contains("udfps", ignoreCase = true) ||
+                    l.contains("sensorLocation", ignoreCase = true) ||
+                    l.contains("SensorLocation", ignoreCase = true) ||
+                    l.contains("fod", ignoreCase = true)
+                ) {
+                    val m = coordRegex.find(l)
+                    entries.add(
+                        UdfpsLocationEntry(
+                            source = if (l.contains("SensorLocationInternal")) "dumpsys_sensor_location" else "dumpsys_line",
+                            sensorId = Regex("""sensorId[=:]\s*(\d+)""").find(l)?.groupValues?.get(1),
+                            xPx = m?.groupValues?.get(1)?.toIntOrNull(),
+                            yPx = m?.groupValues?.get(2)?.toIntOrNull(),
+                            radiusPx = m?.groupValues?.get(3)?.toIntOrNull(),
+                            rawLine = l.take(300),
+                        )
+                    )
+                }
+            }
+            return entries.distinctBy { it.rawLine }.take(25)
+        }
+
+        private fun extractUdfpsKeyLines(raw: String): Map<String, String> {
+            val result = linkedMapOf<String, String>()
+            for (line in raw.lines()) {
+                val lower = line.lowercase()
+                if (lower.contains("udfps") || lower.contains("fod") || lower.contains("fingerprint") || lower.contains("hbm") || lower.contains("biometric")) {
+                    val clean = line.trim()
+                    if (clean.isNotBlank() && result.size < 60) {
+                        result["line_${result.size}"] = clean.take(260)
+                    }
+                }
+            }
+            return result
+        }
+
+        fun detectPartition(path: String): String = when {
+            path.startsWith("/vendor") -> "vendor"
+            path.startsWith("/odm") -> "odm"
+            path.startsWith("/system_ext") -> "system_ext"
+            path.startsWith("/product") -> "product"
+            path.startsWith("/apex") -> "apex"
+            path.startsWith("/system") -> "system"
+            else -> "other"
+        }
+    }
+}
