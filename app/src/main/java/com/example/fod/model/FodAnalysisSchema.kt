@@ -73,6 +73,7 @@ data class UdfpsAndSensorConfig(
     @Json(name = "systemui_udfps_configs") val systemUiUdfpsConfigs: Map<String, String>,
     @Json(name = "dumpsys_fingerprint_raw") val dumpsysFingerprintRaw: String,
     @Json(name = "dumpsys_biometric_raw") val dumpsysBiometricRaw: String,
+    @Json(name = "systemui_service_dump_excerpt") val systemUiServiceDumpExcerpt: String = "",
 )
 
 @JsonClass(generateAdapter = true)
@@ -92,6 +93,15 @@ data class HalVintfAndBinderInventory(
     @Json(name = "vintf_files") val vintfFiles: List<VintfFileContent>,
     @Json(name = "biometric_and_display_processes") val biometricAndDisplayProcesses: List<ProcessEntry>,
     @Json(name = "binder_service_list_matched") val binderServiceListMatched: List<String>,
+    @Json(name = "hal_process_maps_and_fds") val halProcessMapsAndFds: List<HalProcessRuntimeDetail> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class HalProcessRuntimeDetail(
+    @Json(name = "pid") val pid: String,
+    @Json(name = "process_name") val processName: String,
+    @Json(name = "mapped_libraries") val mappedLibraries: List<String>,
+    @Json(name = "open_file_descriptors") val openFileDescriptors: List<String>,
 )
 
 @JsonClass(generateAdapter = true)
@@ -132,6 +142,15 @@ data class NativeBinariesAndElfAudit(
     @Json(name = "discovered_libraries") val discoveredLibraries: List<FileMetadataEntry>,
     @Json(name = "elf_audits") val elfAudits: List<ElfBinaryAudit>,
     @Json(name = "missing_dependencies_summary") val missingDependenciesSummary: List<MissingElfDependency>,
+    @Json(name = "vendor_fod_binary_strings") val vendorFodBinaryStrings: List<BinaryStringAudit> = emptyList(),
+)
+
+@JsonClass(generateAdapter = true)
+data class BinaryStringAudit(
+    @Json(name = "binary_path") val binaryPath: String,
+    @Json(name = "sysfs_and_dev_paths") val sysfsAndDevPaths: List<String>,
+    @Json(name = "property_keys") val propertyKeys: List<String>,
+    @Json(name = "fod_hbm_symbols") val fodHbmSymbols: List<String>,
 )
 
 @JsonClass(generateAdapter = true)
@@ -243,6 +262,8 @@ data class DynamicEnrollmentTrace(
     @Json(name = "challenge_events") val challengeEvents: List<String>,
     @Json(name = "enroll_callbacks") val enrollCallbacks: List<String>,
     @Json(name = "error_callbacks") val errorCallbacks: List<String>,
+    @Json(name = "during_enroll_display_dump") val duringEnrollDisplayDump: String = "",
+    @Json(name = "during_enroll_surfaceflinger_dump") val duringEnrollSurfaceFlingerDump: String = "",
 )
 
 @JsonClass(generateAdapter = true)

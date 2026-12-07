@@ -23,11 +23,18 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
 
+    private var enrollLaunchedAtMs: Long = 0L
+
     private val enrollLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) {
+    ) { result ->
         if (viewModel.uiState.value.phase is AnalyzerPhase.CapturingLiveEnrollment) {
-            viewModel.finishCaptureAndGenerateReports(enrollmentAttempted = true)
+            val elapsed = android.os.SystemClock.elapsedRealtime() - enrollLaunchedAtMs
+            if (result.resultCode == RESULT_OK || elapsed >= 3_500L) {
+                viewModel.finishCaptureAndGenerateReports(enrollmentAttempted = true)
+            } else {
+                viewModel.onEnrollmentIntentBounced()
+            }
         }
     }
 
@@ -63,6 +70,11 @@ class MainActivity : ComponentActivity() {
                     onSkipEnrollAndFinalize = {
                         viewModel.finishCaptureAndGenerateReports(enrollmentAttempted = false)
                     },
+                    onReopenEnrollSettings = {
+                        viewModel.reopenEnrollmentSettings { intent ->
+                            tryLaunchIntent(intent)
+                        }
+                    },
                     onFinishCapture = {
                         viewModel.finishCaptureAndGenerateReports(enrollmentAttempted = true)
                     },
@@ -96,6 +108,7 @@ class MainActivity : ComponentActivity() {
     private fun tryLaunchIntent(intent: Intent): Boolean {
         return try {
             if (intent.resolveActivity(packageManager) != null) {
+                enrollLaunchedAtMs = android.os.SystemClock.elapsedRealtime()
                 enrollLauncher.launch(intent)
                 true
             } else {

@@ -13,6 +13,7 @@ import com.example.fod.model.CollectorExecutionEntry
 import com.example.fod.model.ConfigFileExcerpt
 import com.example.fod.model.DisplayHbmPowerAndAodInventory
 import com.example.fod.model.HalInterfaceEntry
+import com.example.fod.model.HalProcessRuntimeDetail
 import com.example.fod.model.HalVintfAndBinderInventory
 import com.example.fod.model.PackageEntry
 import com.example.fod.model.PackagesOverlaysAndInitRc
@@ -63,7 +64,7 @@ class StaticSystemCollector(
         val propInventory = categorizeProperties(allProps)
 
         onProgress("Analyse UDFPS, BiometricService & FingerprintService…", 0.28f)
-        val udfpsConfig = collectUdfpsAndSensor(log)
+        val udfpsConfig = collectUdfpsAndSensor(log, allProps)
 
         onProgress("Inspection HAL HIDL/AIDL, VINTF & Binder…", 0.44f)
         val halVintf = collectHalVintfAndBinder(log)
@@ -205,7 +206,10 @@ class StaticSystemCollector(
         )
     }
 
-    private suspend fun collectUdfpsAndSensor(log: MutableList<CollectorExecutionEntry>): UdfpsAndSensorConfig {
+    private suspend fun collectUdfpsAndSensor(
+        log: MutableList<CollectorExecutionEntry>,
+        allProps: Map<String, String>,
+    ): UdfpsAndSensorConfig {
         val pm = context.packageManager
         val hasFpFeature = runCatching { pm.hasSystemFeature(PackageManager.FEATURE_FINGERPRINT) }.getOrDefault(false)
         val hasBioFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -225,6 +229,16 @@ class StaticSystemCollector(
         val dumpsysBio = runTracked(log, "dumpsys_biometric", "dumpsys biometric") {
             runner.execRoot("dumpsys biometric 2>/dev/null", 8_000L)
         }
+        val sysUiServiceRes = runTracked(
+            log,
+            "dumpsys_systemui_service",
+            "dumpsys activity service com.android.systemui/.SystemUIService",
+        ) {
+            runner.execRoot(
+                "(dumpsys activity service com.android.systemui/.SystemUIService 2>/dev/null || dumpsys activity service com.android.systemui 2>/dev/null) | grep -iE 'udfps|fod|authcontroller|hbm|biometric|bouncer|sensorlocation|fingerprint' -C 1 | head -n 140 || true",
+                7_000L,
+            )
+        }
         val overlayDumpSysUi = runTracked(log, "overlay_dump_systemui", "cmd overlay dump com.android.systemui") {
             runner.execRoot("cmd overlay dump com.android.systemui 2>/dev/null | head -n 400", 6_000L)
         }
@@ -232,16 +246,29 @@ class StaticSystemCollector(
             runner.execRoot("cmd overlay dump android 2>/dev/null | head -n 400", 6_000L)
         }
 
-        val combined = dumpsysFp.stdout + "\n" + dumpsysBio.stdout
-        val locations = parseUdfpsLocations(combined)
-        val fwConfigs = extractUdfpsKeyLines(overlayDumpFw.stdout)
-        val sysUiConfigs = extractUdfpsKeyLines(overlayDumpSysUi.stdout)
+        val combined = dumpsysFp.stdout + "\n" + dumpsysBio.stdout + "\n" + sysUiServiceRes.stdout
+        val locations = parseUdfpsLocations(combined, allProps)
 
-        val lower = combined.lowercase()
+        val fwConfigs = linkedMapOf<String, String>()
+        fwConfigs.putAll(readAppUdfpsResources("android"))
+        fwConfigs.putAll(extractUdfpsKeyLines(overlayDumpFw.stdout))
+
+        val sysUiConfigs = linkedMapOf<String, String>()
+        sysUiConfigs.putAll(readAppUdfpsResources("com.android.systemui"))
+        sysUiConfigs.putAll(extractUdfpsKeyLines(overlayDumpSysUi.stdout))
+
+        val propUdfpsSignal = allProps.entries
+            .filter { (k, _) ->
+                val kl = k.lowercase()
+                kl.contains("udfps") || kl.contains("fod") || kl.contains("fingerprint") || kl.contains("fp.")
+            }
+            .joinToString("\n") { "${it.key}=${it.value}" }
+
+        val lower = (combined + "\n" + propUdfpsSignal + "\n" + sysUiConfigs.values.joinToString("\n")).lowercase()
         val sensorType = when {
             lower.contains("udfps_optical") || lower.contains("optical") -> "UDFPS_OPTICAL"
             lower.contains("udfps_ultrasonic") || lower.contains("ultrasonic") -> "UDFPS_ULTRASONIC"
-            lower.contains("udfps") || locations.isNotEmpty() -> "UDFPS_GENERIC"
+            lower.contains("udfps") || lower.contains("fod") || locations.isNotEmpty() -> "UDFPS_GENERIC"
             lower.contains("power_button") || lower.contains("side") -> "SIDE_CAPACITIVE"
             lower.contains("rear") -> "REAR_CAPACITIVE"
             hasFpFeature -> "UNKNOWN_FINGERPRINT"
@@ -258,7 +285,53 @@ class StaticSystemCollector(
             systemUiUdfpsConfigs = sysUiConfigs,
             dumpsysFingerprintRaw = dumpsysFp.stdout.take(30_000),
             dumpsysBiometricRaw = dumpsysBio.stdout.take(30_000),
+            systemUiServiceDumpExcerpt = sysUiServiceRes.stdout.take(14_000),
         )
+    }
+
+    private fun readAppUdfpsResources(targetPackage: String): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        val res = runCatching { context.packageManager.getResourcesForApplication(targetPackage) }.getOrNull()
+            ?: return out
+        val resourceSpecs = listOf(
+            "config_udfps_sensor_location" to "array",
+            "config_udfps_sensor_props" to "array",
+            "config_udfpsVendorCode" to "integer",
+            "config_udfps_illumination_transition_ms" to "integer",
+            "config_udfps_hbm_type" to "integer",
+            "config_biometricFrrNotificationEnabled" to "bool",
+            "config_udfps_touch_detection" to "bool",
+            "config_supportsUdfps" to "bool",
+            "config_is_powerbutton_fps" to "bool",
+            "config_display_fod" to "bool",
+            "config_fod_sensor_location" to "array",
+            "config_dozeAlwaysOnDisplayAvailable" to "bool",
+            "config_dozeSupportsAodWallpaper" to "bool",
+            "udfps_sensor_location" to "array",
+            "udfps_padding" to "dimen",
+            "config_udfpsIconColor" to "color",
+            "config_biometric_udfps_enrollment_progress" to "bool",
+        )
+        for ((name, defType) in resourceSpecs) {
+            val id = runCatching { res.getIdentifier(name, defType, targetPackage) }.getOrDefault(0)
+            if (id != 0) {
+                val value = runCatching {
+                    when (defType) {
+                        "bool" -> res.getBoolean(id).toString()
+                        "integer" -> res.getInteger(id).toString()
+                        "dimen" -> "${res.getDimension(id)}px"
+                        "color" -> "#${Integer.toHexString(res.getColor(id, null))}"
+                        "array" -> res.getIntArray(id).joinToString(",")
+                            .ifBlank { res.getStringArray(id).joinToString(",") }
+                        else -> res.getString(id)
+                    }
+                }.getOrNull()
+                if (!value.isNullOrBlank()) {
+                    out["res:$targetPackage:$defType/$name"] = value
+                }
+            }
+        }
+        return out
     }
 
     private suspend fun collectHalVintfAndBinder(log: MutableList<CollectorExecutionEntry>): HalVintfAndBinderInventory {
@@ -298,14 +371,7 @@ class StaticSystemCollector(
         }
 
         val hidlList = lshalRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.map { line ->
-            val parts = line.split(Regex("\\s+")).filter { it.isNotBlank() }
-            HalInterfaceEntry(
-                interfaceName = parts.firstOrNull() ?: line,
-                transport = parts.getOrNull(1) ?: "unknown",
-                status = parts.getOrNull(2) ?: "unknown",
-                pid = parts.firstOrNull { it.all(Char::isDigit) },
-                rawLine = line,
-            )
+            parseLshalLine(line)
         }
 
         val aidlMatchedLines = aidlRes.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }
@@ -335,13 +401,80 @@ class StaticSystemCollector(
             }
         }
 
+        val halProcesses = processes.filter { proc ->
+            val p = proc.processName.lowercase()
+            proc.pid.all(Char::isDigit) && proc.pid.isNotBlank() &&
+                (p.contains("fingerprint") || p.contains("biometrics") || p.contains("goodix") ||
+                    p.contains("fpc") || p.contains("silead") || p.contains("egis") || p.contains("qfp") || p.contains("fod"))
+        }.take(4)
+
+        val halRuntimeDetails = collectHalProcessRuntimeDetails(log, halProcesses)
+
         return HalVintfAndBinderInventory(
             hidlInterfaces = hidlList,
             aidlServices = aidlEntries,
             vintfFiles = vintfFiles,
             biometricAndDisplayProcesses = processes,
             binderServiceListMatched = aidlMatchedLines,
+            halProcessMapsAndFds = halRuntimeDetails,
         )
+    }
+
+    private suspend fun collectHalProcessRuntimeDetails(
+        log: MutableList<CollectorExecutionEntry>,
+        halProcesses: List<ProcessEntry>,
+    ): List<HalProcessRuntimeDetail> {
+        if (halProcesses.isEmpty()) return emptyList()
+        val script = halProcesses.joinToString("\n") { proc ->
+            val pid = proc.pid
+            """
+            echo "===HAL_PROC_START:$pid:${proc.processName}==="
+            echo "--MAPS--"
+            grep -oE '/[^ ]+\.so' /proc/$pid/maps 2>/dev/null | sort -u | head -n 90 || true
+            echo "--FD--"
+            ls -l /proc/$pid/fd 2>/dev/null | head -n 50 || true
+            echo "===HAL_PROC_END==="
+            """.trimIndent()
+        }
+        val res = runTracked(log, "hal_proc_maps_fd", "cat /proc/<fp_hal_pid>/maps & ls -l /proc/<fp_hal_pid>/fd") {
+            runner.execRoot(script, 7_000L)
+        }
+        val details = mutableListOf<HalProcessRuntimeDetail>()
+        var currentPid = ""
+        var currentName = ""
+        var mode = ""
+        val maps = mutableListOf<String>()
+        val fds = mutableListOf<String>()
+        for (line in res.stdout.lines()) {
+            when {
+                line.startsWith("===HAL_PROC_START:") && line.endsWith("===") -> {
+                    val header = line.removePrefix("===HAL_PROC_START:").removeSuffix("===")
+                    currentPid = header.substringBefore(':')
+                    currentName = header.substringAfter(':', "")
+                    mode = ""
+                    maps.clear()
+                    fds.clear()
+                }
+                line == "--MAPS--" -> mode = "MAPS"
+                line == "--FD--" -> mode = "FD"
+                line == "===HAL_PROC_END===" -> {
+                    if (currentPid.isNotBlank()) {
+                        details.add(
+                            HalProcessRuntimeDetail(
+                                pid = currentPid,
+                                processName = currentName,
+                                mappedLibraries = maps.toList(),
+                                openFileDescriptors = fds.toList(),
+                            )
+                        )
+                    }
+                    currentPid = ""
+                }
+                line.isNotBlank() && mode == "MAPS" -> maps.add(line.trim())
+                line.isNotBlank() && mode == "FD" -> fds.add(line.trim().take(220))
+            }
+        }
+        return details
     }
 
     private suspend fun collectPackagesOverlaysAndInit(log: MutableList<CollectorExecutionEntry>): PackagesOverlaysAndInitRc {
@@ -378,12 +511,15 @@ class StaticSystemCollector(
             .take(120)
 
         val xmlFind = runTracked(log, "find_fod_xml", "find /vendor/etc /odm/etc /system_ext/etc /system/etc /product/etc -name '*.xml'") {
-            runner.execRoot("grep -rilE 'udfps|fod|fingerprint|biometrics' /vendor/etc /odm/etc /system_ext/etc /product/etc 2>/dev/null | head -n 16 || true", 8_000L)
+            runner.execRoot(
+                "find /vendor/etc /odm/etc /system_ext/etc /product/etc /system/etc -type f -name '*.xml' 2>/dev/null | xargs grep -ilE 'udfps|fod|fingerprint|biometrics' 2>/dev/null | head -n 18 || true",
+                8_000L,
+            )
         }
-        val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 16)
+        val xmlConfigs = readConfigExcerpts(xmlFind.stdout, maxFiles = 18)
 
         val initFind = runTracked(log, "find_init_rc", "grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /*/etc/init") {
-            runner.execRoot("grep -rilE 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /vendor/etc/init /odm/etc/init /system/etc/init /system_ext/etc/init 2>/dev/null | head -n 16 || true", 8_000L)
+            runner.execRoot("grep -rilE --include='*.rc' 'fingerprint|biometrics|fod|udfps|goodix|fpc|silead|egis|qfp|tee' /vendor/etc/init /odm/etc/init /system/etc/init /system_ext/etc/init 2>/dev/null | head -n 16 || true", 8_000L)
         }
         val initConfigs = readConfigExcerpts(initFind.stdout, maxFiles = 16)
 
@@ -507,11 +643,16 @@ class StaticSystemCollector(
         val drmPaths = findDrm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() }.distinct()
         val drmNodes = batchReadSysfs(drmPaths)
 
-        val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' || true"
+        val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' | grep -viE 'pi_pixel_device_cache' || true"
         val aodRes = runTracked(log, "settings_aod_doze", aodCmd) { runner.execRoot(aodCmd, 5_000L) }
         val aodMap = aodRes.stdout.lines().mapNotNull { line ->
             val idx = line.indexOf('=')
-            if (idx > 0) line.substring(0, idx).trim() to line.substring(idx + 1).trim() else null
+            if (idx > 0) {
+                val key = line.substring(0, idx).trim()
+                val value = line.substring(idx + 1).trim()
+                if (key == "pi_pixel_device_cache" || value.length > 400) null
+                else key to value.take(300)
+            } else null
         }.toMap()
 
         val dumpsysDisplay = runTracked(log, "dumpsys_display", "dumpsys display") {
@@ -642,9 +783,42 @@ class StaticSystemCollector(
             return map
         }
 
-        fun parseUdfpsLocations(raw: String): List<UdfpsLocationEntry> {
+        fun parseLshalLine(line: String): HalInterfaceEntry {
+            val parts = line.split(Regex("\\s+")).filter { it.isNotBlank() }
+            val ifaceIdx = parts.indexOfFirst { it.contains("::") }
+            if (ifaceIdx >= 0) {
+                val iface = parts[ifaceIdx]
+                val flags = parts.getOrNull(0)?.takeIf { ifaceIdx > 0 } ?: "hwbinder"
+                val registeredToken = parts.getOrNull(1)?.takeIf { ifaceIdx >= 2 }
+                    ?: parts.firstOrNull { it == "Y" || it == "N" || it == "?" || it.equals("alive", true) }
+                    ?: "unknown"
+                val statusStr = when (registeredToken) {
+                    "Y" -> "alive (Y)"
+                    "N" -> "not_registered_vintf (N)"
+                    else -> registeredToken
+                }
+                val pid = parts.drop(ifaceIdx + 1).firstOrNull { it.all(Char::isDigit) }
+                    ?: parts.firstOrNull { it.all(Char::isDigit) }
+                return HalInterfaceEntry(
+                    interfaceName = iface,
+                    transport = flags,
+                    status = statusStr,
+                    pid = pid,
+                    rawLine = line,
+                )
+            }
+            return HalInterfaceEntry(
+                interfaceName = parts.firstOrNull() ?: line,
+                transport = parts.getOrNull(1) ?: "unknown",
+                status = parts.getOrNull(2) ?: "unknown",
+                pid = parts.firstOrNull { it.all(Char::isDigit) },
+                rawLine = line,
+            )
+        }
+
+        fun parseUdfpsLocations(raw: String, props: Map<String, String> = emptyMap()): List<UdfpsLocationEntry> {
             val entries = mutableListOf<UdfpsLocationEntry>()
-            val coordRegex = Regex("""(\d+)\s*,\s*(\d+)\s*,\s*(\d+)""")
+            val coordRegex = Regex("""(\d+)\s*[,|]\s*(\d+)\s*[,|]\s*(\d+)""")
             for (line in raw.lines()) {
                 val l = line.trim()
                 if (l.contains("udfps", ignoreCase = true) ||
@@ -663,6 +837,24 @@ class StaticSystemCollector(
                             rawLine = l.take(300),
                         )
                     )
+                }
+            }
+            for ((k, v) in props) {
+                val kl = k.lowercase()
+                if (kl.contains("sensor_location") || kl.contains("fod.location") || kl.contains("udfps") || kl.contains("fod_pos")) {
+                    val m = coordRegex.find(v)
+                    if (m != null) {
+                        entries.add(
+                            UdfpsLocationEntry(
+                                source = "prop:$k",
+                                sensorId = null,
+                                xPx = m.groupValues[1].toIntOrNull(),
+                                yPx = m.groupValues[2].toIntOrNull(),
+                                radiusPx = m.groupValues[3].toIntOrNull(),
+                                rawLine = "$k=$v".take(300),
+                            )
+                        )
+                    }
                 }
             }
             return entries.distinctBy { it.rawLine }.take(25)

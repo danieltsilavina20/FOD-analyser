@@ -1,6 +1,8 @@
 package com.example
 
 import com.example.fod.analyzer.FodCausalAnalyzer
+import com.example.fod.collector.ElfAndVintfCollector
+import com.example.fod.collector.StaticSystemCollector
 import com.example.fod.elf.ElfParser
 import com.example.fod.export.JsonReportExporter
 import com.example.fod.model.AidlServiceEntry
@@ -103,6 +105,46 @@ class FodDiagnosticEngineTest {
         assertTrue(analysisJson.contains("\"document_type\": \"fod_system_analysis\""))
         assertTrue(reportJson.contains("\"schema_version\": \"1.0.0\""))
         assertTrue(reportJson.contains("\"document_type\": \"fod_diagnostic_report\""))
+    }
+
+    @Test
+    fun `udfps parser handles pipe-separated vendor sensor location property`() {
+        val locations = StaticSystemCollector.parseUdfpsLocations(
+            raw = "Fps state: 0",
+            props = mapOf("persist.vendor.fingerprint.sensor_location" to "540|1810|95"),
+        )
+        assertEquals(1, locations.size)
+        assertEquals(540, locations[0].xPx)
+        assertEquals(1810, locations[0].yPx)
+        assertEquals(95, locations[0].radiusPx)
+        assertEquals("prop:persist.vendor.fingerprint.sensor_location", locations[0].source)
+    }
+
+    @Test
+    fun `lshal parser extracts actual HIDL interface name and PID instead of flag columns`() {
+        val entry = StaticSystemCollector.parseLshalLine(
+            "DM,FC N vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default                    0/1        1562"
+        )
+        assertEquals(
+            "vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default",
+            entry.interfaceName,
+        )
+        assertEquals("DM,FC", entry.transport)
+        assertEquals("not_registered_vintf (N)", entry.status)
+        assertEquals("1562", entry.pid)
+    }
+
+    @Test
+    fun `elf collector whitelists LLNDK libbinder_ndk and extracts vendor sysfs strings`() {
+        assertTrue(ElfAndVintfCollector.isLlndkLibrary("libbinder_ndk.so"))
+        assertFalse(ElfAndVintfCollector.isLlndkLibrary("libvendor_proprietary.so"))
+
+        val fakeRoData = "/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui\u0000persist.vendor.fingerprint.type\u0000notifyFingerDown\u0000"
+            .toByteArray(Charsets.US_ASCII)
+        val strings = ElfAndVintfCollector.extractFodBinaryStrings("/vendor/lib64/libudfpshandler.so", fakeRoData)
+        assertTrue(strings.sysfsAndDevPaths.contains("/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui"))
+        assertTrue(strings.propertyKeys.contains("persist.vendor.fingerprint.type"))
+        assertTrue(strings.fodHbmSymbols.contains("notifyFingerDown"))
     }
 
     private fun baseAnalysis(

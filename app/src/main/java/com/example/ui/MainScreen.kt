@@ -79,6 +79,7 @@ fun MainScreen(
     onRequestStoragePermission: () -> Unit,
     onConfirmEnrollLaunch: () -> Unit,
     onSkipEnrollAndFinalize: () -> Unit,
+    onReopenEnrollSettings: () -> Unit = {},
     onFinishCapture: () -> Unit,
     onReset: () -> Unit,
 ) {
@@ -174,6 +175,7 @@ fun MainScreen(
                             LiveCapturePanel(
                                 launchMethod = phase.launchMethod,
                                 elapsedSec = phase.elapsedSec,
+                                onReopenEnrollSettings = onReopenEnrollSettings,
                                 onFinishCapture = onFinishCapture,
                             )
                         }
@@ -519,6 +521,7 @@ private fun ProgressPanel(
 private fun LiveCapturePanel(
     launchMethod: String,
     elapsedSec: Int,
+    onReopenEnrollSettings: () -> Unit,
     onFinishCapture: () -> Unit,
 ) {
     ElevatedCard(
@@ -561,6 +564,25 @@ private fun LiveCapturePanel(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            OutlinedButton(
+                onClick = onReopenEnrollSettings,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("reopen_enroll_settings_button"),
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Fingerprint,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = stringResource(R.string.btn_reopen_enroll_settings),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
             Button(
                 onClick = onFinishCapture,
                 modifier = Modifier

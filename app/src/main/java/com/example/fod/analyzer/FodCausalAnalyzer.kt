@@ -142,14 +142,15 @@ class FodCausalAnalyzer {
         // UDFPS config checks
         val hasUdfpsCoords = analysis.udfpsAndSensor.udfpsSensorLocations.any { it.xPx != null && it.yPx != null } ||
             analysis.udfpsAndSensor.frameworkResUdfpsConfigs.isNotEmpty() ||
-            analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty()
+            analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty() ||
+            analysis.udfpsAndSensor.sensorTypeInferred.startsWith("UDFPS_")
 
         verifiedFacts.add(
             VerifiedFact(
                 id = "FACT_UDFPS_CONFIG",
                 category = "udfps",
                 statement = if (hasUdfpsCoords) "Configuration UDFPS présente (${analysis.udfpsAndSensor.sensorTypeInferred})" else "Aucune géométrie ou configuration UDFPS trouvée dans dumpsys/overlays",
-                exactPathOrKey = "dumpsys fingerprint / overlays",
+                exactPathOrKey = "dumpsys fingerprint / props / overlays",
                 observedValue = analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull()?.rawLine ?: analysis.udfpsAndSensor.sensorTypeInferred,
                 evidenceRef = "udfps_and_sensor",
             )
@@ -189,8 +190,11 @@ class FodCausalAnalyzer {
         val hbmChanged = trace.hbmSysfsTimeline.any { it.changedFromBaseline }
         val hbmLogTriggered = trace.logcatMatchedLines.any { l ->
             val ll = l.lowercase()
-            ll.contains("hbm") || ll.contains("lhbm") || ll.contains("dimlayer") || ll.contains("illumination") || ll.contains("fod_status")
-        } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod", true) }
+            ll.contains("hbm") || ll.contains("lhbm") || ll.contains("dimlayer") || ll.contains("illumination") || ll.contains("fod_status") || ll.contains("udfpsoverlay")
+        } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod", true) } ||
+            trace.duringEnrollSurfaceFlingerDump.lowercase().let { sf ->
+                sf.contains("udfps") || sf.contains("fod") || sf.contains("hbm") || sf.contains("dim")
+            }
 
         val hasChallenge = trace.challengeEvents.isNotEmpty() ||
             trace.logcatMatchedLines.any { it.contains("generateChallenge", true) || it.contains("preEnroll", true) }
@@ -206,7 +210,10 @@ class FodCausalAnalyzer {
         val stage1Ok = hasBiometricHal && hasBioProcess && missingElfDeps.isEmpty()
         val stage2Ok = analysis.udfpsAndSensor.hasFingerprintFeature && hasUdfpsCoords
         val stage3Ok = analysis.packagesOverlaysInit.biometricRelatedPackages.any { it.packageName.contains("systemui") } &&
-            (analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty() || analysis.packagesOverlaysInit.overlayListMatched.isNotEmpty() || hasUdfpsCoords)
+            (analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty() ||
+                analysis.udfpsAndSensor.systemUiServiceDumpExcerpt.isNotBlank() ||
+                analysis.packagesOverlaysInit.overlayListMatched.isNotEmpty() ||
+                hasUdfpsCoords)
         val stage4Ok = !trace.enrollmentAttempted || hasTouch
         val stage5Ok = !trace.enrollmentAttempted || hbmChanged || hbmLogTriggered
         val stage6Ok = !trace.enrollmentAttempted || (hasChallenge && !hasEnrollError) || hasAcquireOrSuccess

@@ -1,6 +1,7 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ComponentName
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
@@ -251,6 +252,34 @@ class MainViewModel @JvmOverloads constructor(
         }
     }
 
+    fun onEnrollmentIntentBounced() {
+        if (_uiState.value.phase !is AnalyzerPhase.CapturingLiveEnrollment) return
+        viewModelScope.launch {
+            val (method, ok) = tryOpenEnrollmentViaRootShell()
+            dynamicTracer.recordEnrollmentLaunch(method, ok)
+            _uiState.update { state ->
+                val cur = state.phase
+                if (cur is AnalyzerPhase.CapturingLiveEnrollment) {
+                    state.copy(phase = cur.copy(launchMethod = "$method (${if (ok) "ok" else "fallback"})"))
+                } else state
+            }
+        }
+    }
+
+    fun reopenEnrollmentSettings(launchActivity: (Intent) -> Boolean) {
+        if (_uiState.value.phase !is AnalyzerPhase.CapturingLiveEnrollment) return
+        viewModelScope.launch {
+            val (method, ok) = tryOpenSystemEnrollment(launchActivity)
+            dynamicTracer.recordEnrollmentLaunch(method, ok)
+            _uiState.update { state ->
+                val cur = state.phase
+                if (cur is AnalyzerPhase.CapturingLiveEnrollment) {
+                    state.copy(phase = cur.copy(launchMethod = method))
+                } else state
+            }
+        }
+    }
+
     fun resetToIdle() {
         timerJob?.cancel()
         _uiState.update { it.copy(phase = AnalyzerPhase.Idle, previousCrashNotice = null) }
@@ -260,6 +289,24 @@ class MainViewModel @JvmOverloads constructor(
         launchActivity: (Intent) -> Boolean,
     ): Pair<String, Boolean> {
         val candidates = buildList {
+            @Suppress("DEPRECATION")
+            add("ACTION_FINGERPRINT_ENROLL" to Intent(Settings.ACTION_FINGERPRINT_ENROLL))
+            add(
+                "SETTINGS_FP_ENROLL_INTRO" to Intent().setComponent(
+                    ComponentName(
+                        "com.android.settings",
+                        "com.android.settings.biometrics.fingerprint.FingerprintEnrollIntroduction",
+                    )
+                )
+            )
+            add(
+                "SETTINGS_FP_SETTINGS" to Intent().setComponent(
+                    ComponentName(
+                        "com.android.settings",
+                        "com.android.settings.biometrics.fingerprint.FingerprintSettings",
+                    )
+                )
+            )
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 add(
                     "ACTION_BIOMETRIC_ENROLL" to Intent(Settings.ACTION_BIOMETRIC_ENROLL).apply {
@@ -270,22 +317,44 @@ class MainViewModel @JvmOverloads constructor(
                     }
                 )
             }
-            @Suppress("DEPRECATION")
-            add("ACTION_FINGERPRINT_ENROLL" to Intent(Settings.ACTION_FINGERPRINT_ENROLL))
             add("ACTION_SECURITY_SETTINGS" to Intent(Settings.ACTION_SECURITY_SETTINGS))
         }
 
         for ((label, intent) in candidates) {
             if (launchActivity(intent)) {
-                return label to true
+                delay(650L)
+                val resumed = runner.execRoot(
+                    "dumpsys activity activities 2>/dev/null | grep -iE 'ResumedActivity|topResumedActivity' | head -n 4 || true",
+                    2_500L,
+                ).stdout
+                if (resumed.contains("com.android.settings", ignoreCase = true) ||
+                    resumed.contains("fingerprint", ignoreCase = true) ||
+                    resumed.contains("biometric", ignoreCase = true) ||
+                    resumed.contains("ConfirmLock", ignoreCase = true)
+                ) {
+                    return label to true
+                }
             }
         }
 
-        val amRes = runner.execRoot(
-            "am start -a android.settings.FINGERPRINT_ENROLL || am start -a android.settings.BIOMETRIC_ENROLL || am start -a android.settings.SECURITY_SETTINGS",
-            4_000L,
+        return tryOpenEnrollmentViaRootShell()
+    }
+
+    private suspend fun tryOpenEnrollmentViaRootShell(): Pair<String, Boolean> {
+        val rootCommands = listOf(
+            "ROOT_AM_FP_ENROLL" to "am start --user 0 -a android.settings.FINGERPRINT_ENROLL",
+            "ROOT_AM_FP_INTRO" to "am start --user 0 -n com.android.settings/.biometrics.fingerprint.FingerprintEnrollIntroduction",
+            "ROOT_AM_FP_SETTINGS" to "am start --user 0 -n com.android.settings/.biometrics.fingerprint.FingerprintSettings",
+            "ROOT_AM_SECURITY" to "am start --user 0 -a android.settings.SECURITY_SETTINGS",
         )
-        return "ROOT_AM_START" to amRes.isSuccess
+        for ((label, cmd) in rootCommands) {
+            val res = runner.execRoot(cmd, 4_000L)
+            val out = (res.stdout + "\n" + res.stderr).lowercase()
+            if (res.isSuccess && !out.contains("error:") && !out.contains("unable to resolve")) {
+                return label to true
+            }
+        }
+        return "ROOT_AM_FAILED" to false
     }
 
     companion object {

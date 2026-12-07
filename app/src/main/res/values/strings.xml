@@ -17,6 +17,7 @@
     <string name="btn_start_analysis">Lancer l\'analyse FOD</string>
     <string name="btn_retry_analysis">Relancer l\'analyse</string>
     <string name="btn_finish_capture">Terminer la capture et générer les JSON</string>
+    <string name="btn_reopen_enroll_settings">Rouvrir Paramètres Empreinte</string>
     <string name="btn_recheck_root">Revérifier Root</string>
     <string name="phase_static_title">Collecte statique &amp; Audit ELF/VINTF</string>
     <string name="phase_live_title">Capture dynamique d\'enrôlement en cours</string>

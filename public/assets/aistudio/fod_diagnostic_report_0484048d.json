@@ -1,0 +1,359 @@
+{
+  "schema_version": "1.0.0",
+  "document_type": "fod_diagnostic_report",
+  "metadata": {
+    "generated_at_iso": "2026-12-07T04:12:33.544Z",
+    "system_analysis_schema_version": "1.0.0",
+    "device_model": "Xiaomi Mi Note 10",
+    "android_release": "17",
+    "android_sdk": 37,
+    "rom_classification": "Stock / Constructeur",
+    "root_available": true
+  },
+  "executive_summary": {
+    "overall_status": "BREAKPOINT_STAGE_2_FRAMEWORK_UDFPS_CONFIG",
+    "completeness_score_percent": 87,
+    "enrollment_attempted": true,
+    "enrollment_outcome": "NO_SENSOR_RESPONSE",
+    "summary_fr": "Point de rupture identifié à l'étage STAGE_2_FRAMEWORK_UDFPS_CONFIG (Framework / BiometricService) : Configuration UDFPS ou feature android.hardware.fingerprint absente/incomplète."
+  },
+  "causal_pipeline_stages": [
+    {
+      "stage_index": 1,
+      "stage_id": "STAGE_1_HAL_AND_VINTF",
+      "layer": "HAL / VINTF / ELF",
+      "status": "PASS",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "HAL biométrique actif et dépendances ELF principales résolues.",
+      "evidence_refs": [
+        "hal_vintf_binder",
+        "native_binaries_elf"
+      ]
+    },
+    {
+      "stage_index": 2,
+      "stage_id": "STAGE_2_FRAMEWORK_UDFPS_CONFIG",
+      "layer": "Framework / BiometricService",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Configuration UDFPS ou feature android.hardware.fingerprint absente/incomplète.",
+      "evidence_refs": [
+        "udfps_and_sensor"
+      ]
+    },
+    {
+      "stage_index": 3,
+      "stage_id": "STAGE_3_SYSTEMUI_OVERLAY",
+      "layer": "SystemUI / Overlays RRO",
+      "status": "PASS",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "SystemUI et overlays biométriques détectés (25 entrées).",
+      "evidence_refs": [
+        "packages_overlays_init"
+      ]
+    },
+    {
+      "stage_index": 4,
+      "stage_id": "STAGE_4_TOUCH_AND_GEOMETRY",
+      "layer": "Input / Touch Kernel",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun événement tactile/fingerdown capturé pendant l'enrôlement.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.touch_events_captured"
+      ]
+    },
+    {
+      "stage_index": 5,
+      "stage_id": "STAGE_5_ILLUMINATION_HBM_DISPLAY",
+      "layer": "Display HAL / SurfaceFlinger / HBM",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucune activation HBM ou nœud FOD sysfs modifié pendant l'appui tactile.",
+      "evidence_refs": [
+        "display_hbm_power_aod",
+        "dynamic_enrollment_trace.hbm_sysfs_timeline"
+      ]
+    },
+    {
+      "stage_index": 6,
+      "stage_id": "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL",
+      "layer": "TEE / FingerprintService / Binder",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun challenge TEE ni callback HAL enroll observé dans la trace.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.challenge_events",
+        "dynamic_enrollment_trace.error_callbacks"
+      ]
+    },
+    {
+      "stage_index": 7,
+      "stage_id": "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK",
+      "layer": "Capteur FOD & Callbacks",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun callback d'acquisition capteur reçu pendant l'enrôlement.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.enroll_callbacks"
+      ]
+    }
+  ],
+  "first_breakpoint": {
+    "breakpoint_detected": true,
+    "stage_id": "STAGE_2_FRAMEWORK_UDFPS_CONFIG",
+    "layer": "Framework / BiometricService",
+    "expected_transition": "FingerprintService expose une géométrie UDFPS valide",
+    "observed_state": "Configuration UDFPS ou feature android.hardware.fingerprint absente/incomplète.",
+    "delta_ms_from_enroll_start": null,
+    "epistemic_status": "VERIFIED_FACT",
+    "root_cause_summary": "Configuration UDFPS ou feature android.hardware.fingerprint absente/incomplète.",
+    "evidence_refs": [
+      "udfps_and_sensor"
+    ]
+  },
+  "chronological_timeline": [],
+  "verified_facts": [
+    {
+      "id": "FACT_ROOT",
+      "category": "environnement",
+      "statement": "Accès root vérifié (uid=0)",
+      "exact_path_or_key": "/product/bin/su",
+      "observed_value": "uid=0(root) gid=0(root) groups=0(root) context=u:r:magisk:s0",
+      "evidence_ref": "metadata.root_granted"
+    },
+    {
+      "id": "FACT_ROM_CLASS",
+      "category": "build",
+      "statement": "ROM Stock / Constructeur détectée",
+      "exact_path_or_key": "ro.system.build.fingerprint",
+      "observed_value": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "evidence_ref": "metadata.gsi_indicators"
+    },
+    {
+      "id": "FACT_HAL_REG",
+      "category": "hal",
+      "statement": "Interface HAL biométrique enregistrée (HIDL/AIDL)",
+      "exact_path_or_key": "lshal / service list",
+      "observed_value": "hidl=26, aidl=16",
+      "evidence_ref": "hal_vintf_binder"
+    },
+    {
+      "id": "FACT_UDFPS_CONFIG",
+      "category": "udfps",
+      "statement": "Aucune géométrie ou configuration UDFPS trouvée dans dumpsys/overlays",
+      "exact_path_or_key": "dumpsys fingerprint / overlays",
+      "observed_value": "UNKNOWN_FINGERPRINT",
+      "evidence_ref": "udfps_and_sensor"
+    },
+    {
+      "id": "FACT_SELINUX_AVC",
+      "category": "selinux",
+      "statement": "8 refus SELinux avc: denied liés à la biométrie/FOD/HBM détectés",
+      "exact_path_or_key": "dmesg / logcat avc",
+      "observed_value": "[21789.543681] type=1400 audit(1796616564.544:735): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0",
+      "evidence_ref": "selinux_permissions.avc_denials_matched"
+    }
+  ],
+  "inaccessible_information": [],
+  "anomalies_and_dependencies": [
+    {
+      "id": "ANOM_VNDK_CROSS",
+      "component": "linker_namespace",
+      "anomaly_type": "VNDK_PARTITION_CROSS_LINK",
+      "severity": "HIGH",
+      "epistemic_status": "VERIFIED_FACT",
+      "details": "/vendor/bin/hw/android.hardware.biometrics.fingerprint-service.xiaomi: Binaire vendor lié vers /system/lib64/libbinder_ndk.so (risque de barrière linker VNDK sur GSI) | /vendor/lib64/android.hardware.biometrics.common-V4-ndk.so: Binaire vendor lié vers /system/lib64/libbinder_ndk.so (risque de barrière linker VNDK sur GSI) | /vendor/lib64/android.hardware.biometrics.common.config.so: Binaire vendor lié vers /system/lib64/libbinder_ndk.so (risque de barrière linker VNDK sur GSI) | /vendor/lib64/android.hardware.biometrics.common.util.so: Binaire vendor lié vers /system/lib64/libbinder_ndk.so (risque de barrière linker VNDK sur GSI) | /vendor/lib64/android.hardware.biometrics.fingerprint-V4-ndk.so: Binaire vendor lié vers /system/lib64/libbinder_ndk.so (risque de barrière linker VNDK sur GSI)",
+      "evidence_refs": [
+        "native_binaries_elf.elf_audits"
+      ]
+    },
+    {
+      "id": "ANOM_SELINUX_AVC",
+      "component": "selinux",
+      "anomaly_type": "AVC_DENIED",
+      "severity": "HIGH",
+      "epistemic_status": "VERIFIED_FACT",
+      "details": "Refus SELinux détectés (8) pouvant bloquer le HAL, les sysfs HBM ou SystemUI.",
+      "evidence_refs": [
+        "selinux_permissions.avc_denials_matched"
+      ]
+    }
+  ],
+  "hypotheses_ranked": [
+    {
+      "id": "HYP_HBM_BRIDGE_MISSING",
+      "rank": 1,
+      "confidence_score": 0.9,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Absence de déclenchement HBM / illumination FOD par SystemUI ou Display HAL",
+      "explanation": "Lors de l'appui tactile sur le capteur optique, aucun nœud sysfs HBM/FOD ni dimlayer SurfaceFlinger n'a basculé à l'état actif, empêchant le capteur optique de lire les crêtes digitales.",
+      "supporting_evidence": [
+        "Aucun changement détecté sur [/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui, /sys/devices/platform/soc/soc:qcom,dsi-display/hbm, /sys/devices/virtual/touch/tp_dev/fod_test] durant la capture"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "dumpsys SurfaceFlinger | grep -iE 'hbm|fod|dim'"
+    },
+    {
+      "id": "HYP_RRO_UDFPS_MISSING",
+      "rank": 2,
+      "confidence_score": 0.88,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Overlay RRO UDFPS/FOD absent ou ignoré par SystemUI GSI",
+      "explanation": "Sous GSI AOSP, framework-res ou SystemUI ne dispose pas de l'overlay constructeur fournissant les coordonnées (X, Y, rayon) ni le mode UDFPS optique/ultrasonique.",
+      "supporting_evidence": [
+        "Absence ou incomplétude des paramètres config_udfps* dans cmd overlay dump"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "cmd overlay dump com.android.systemui | grep -i udfps"
+    },
+    {
+      "id": "HYP_SELINUX_GSI_POLICY",
+      "rank": 3,
+      "confidence_score": 0.85,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Blocage SELinux entre domaine system/system_ext et ressources FOD vendor",
+      "explanation": "Des refus avc: denied empêchent SystemUI ou system_server d'accéder aux services HAL ou aux nœuds sysfs HBM/tactiles.",
+      "supporting_evidence": [
+        "[21789.543681] type=1400 audit(1796616564.544:735): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0",
+        "[21793.387703] type=1400 audit(1796616568.391:736): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0",
+        "[21826.724318] type=1400 audit(1796616601.728:738): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0",
+        "[21828.124983] type=1400 audit(1796616603.128:739): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0",
+        "12-07 07:09:24.544  1127  1127 I auditd  : type=1400 audit(0.0:735): avc:  denied  { read } for  comm=\"HwBinder:1127_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=13418 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "dmesg | grep 'avc: denied' | grep -iE 'fingerprint|hbm|fod|sysfs'"
+    }
+  ],
+  "gsi_minimal_patch_recommendations": [
+    {
+      "id": "PATCH_GSI_RRO_UDFPS",
+      "priority": "CRITICAL",
+      "target_partition_scope": "system / product / system_ext overlay",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Installer un RRO minimal SystemUI & Framework pour la géométrie UDFPS",
+      "rationale": "Injecte les dimensions exactes (X, Y, rayon) et active l'UI UDFPS uniquement via un overlay RRO côté /product ou /system_ext.",
+      "patch_type": "RRO_OVERLAY_APK",
+      "exact_target": "/system_ext/overlay/TrebleFodOverlay.apk",
+      "proposed_change": "Déclarer config_udfps_sensor_location (x, y, radius), config_biometricFrrNotificationEnabled et config_udfps_illumination_transition_ms.",
+      "verification_steps": [
+        "Vérifier [x] devant l'overlay dans cmd overlay list",
+        "Confirmer les coordonnées via dumpsys fingerprint"
+      ]
+    },
+    {
+      "id": "PATCH_GSI_HBM_SYSFS_BRIDGE",
+      "priority": "CRITICAL",
+      "target_partition_scope": "system_ext / system",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Configurer le pont HBM / Display FOD dans SystemUI / Treble",
+      "rationale": "Sous GSI, le framework AOSP ne pilote pas les nœuds sysfs propriétaires constructeur (hbm, fod_status, dimlayer_hbm, notify_fppress) sans UdfpsDisplayMode/bridge côté system_ext.",
+      "patch_type": "SYSTEM_EXT_UDFPS_HBM_BRIDGE",
+      "exact_target": "/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui",
+      "proposed_change": "Relier UdfpsController/UdfpsDisplayMode (ou propriété Treble/phh dédiée) au nœud sysfs HBM identifié lors du diff Stock vs GSI, sans modifier vendor ni boot.",
+      "verification_steps": [
+        "Relancer FOD Analyzer pendant un enrôlement et vérifier hbm_sysfs_timeline[].changed_from_baseline == true"
+      ]
+    },
+    {
+      "id": "PATCH_GSI_SEPOLICY_SYSTEM_EXT",
+      "priority": "HIGH",
+      "target_partition_scope": "system_ext/etc/selinux",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Ajouter les règles sepolicy minimales dans system_ext (plat_sepolicy / system_ext_sepolicy)",
+      "rationale": "Autorise uniquement les permissions Binder/sysfs strictement observées dans avc_denials_matched sans affaiblir SELinux ni toucher à vendor.",
+      "patch_type": "SYSTEM_EXT_CIL_POLICY",
+      "exact_target": "/system_ext/etc/selinux/system_ext_sepolicy.cil",
+      "proposed_change": "Générer des règles allow ciblées à partir des lignes avc: denied extraites dans fod_system_analysis.json.",
+      "verification_steps": [
+        "Vérifier que avc_denials_matched tombe à 0 après application du correctif system_ext"
+      ]
+    }
+  ],
+  "comparison_signature": {
+    "rom_classification": "STOCK",
+    "android_sdk": 37,
+    "vndk_version": null,
+    "hal_interfaces": [
+      "DC,FM",
+      "DM,FC",
+      "X"
+    ],
+    "aidl_services": [
+      "SurfaceFlinger",
+      "SurfaceFlingerAIDL",
+      "android.hardware.biometrics.fingerprint.IFingerprint/default",
+      "android.hardware.power.IPower/default",
+      "auth",
+      "biometric",
+      "color_display",
+      "display",
+      "fingerprint",
+      "lineagelivedisplay",
+      "power",
+      "powerstats",
+      "refresh_rate_ext",
+      "vendor.lineage.livedisplay.IPictureAdjustment/default",
+      "vendor.lineage.livedisplay.ISunlightEnhancement/default",
+      "window"
+    ],
+    "sensor_type_inferred": "UNKNOWN_FINGERPRINT",
+    "udfps_coordinates": [],
+    "missing_elf_libraries": [],
+    "hbm_sysfs_paths": [
+      "/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui",
+      "/sys/devices/platform/soc/soc:qcom,dsi-display/hbm",
+      "/sys/devices/virtual/touch/tp_dev/fod_test"
+    ],
+    "active_overlays": [
+      "[x] android.overlay.angle",
+      "[x] co.aospa.sense.settings.overlay",
+      "[x] com.android.documentsui.overlay",
+      "[x] com.android.internal.systemui.navbar.gestural",
+      "[x] com.android.networkstack.overlay",
+      "[x] com.android.permissioncontroller.overlay",
+      "[x] com.android.settings.mist.overlay",
+      "[x] com.android.systemui.auto_generated_rro_product__",
+      "[x] com.android.systemui.auto_generated_rro_vendor__",
+      "[x] com.android.systemui.hide.smartspace",
+      "[x] com.android.systemui:accent",
+      "[x] com.android.systemui:dynamic",
+      "[x] com.android.systemui:neutral",
+      "[x] com.nikgapps.overlay.gmscore",
+      "[x] org.evolution.overlay.nfc.module"
+    ],
+    "avc_denials_count": 8,
+    "key_properties": {
+      "persist.vendor.sys.fp.fod.large_field": "0",
+      "ro.hardware.fp.udfps": "true",
+      "bluetooth.profile.hfp.ag.enabled": "true",
+      "init.svc.vendor.fingerprint-default": "running",
+      "init.svc_debug_pid.vendor.fingerprint-default": "1562",
+      "persist.vendor.fingerprint.sensor_location": "540|1810|95",
+      "persist.vendor.fingerprint.type": "udfps_optical",
+      "persist.vendor.sys.fp.expolevel": "0x80",
+      "persist.vendor.sys.fp.info": "0xff00004304000000",
+      "persist.vendor.sys.fp.module": "Ofilm",
+      "persist.vendor.sys.fp.mulexposupport": "1",
+      "persist.vendor.sys.fp.uid": "51305554-36312E01-87837C64-71A20000",
+      "persist.vendor.sys.fp.vendor": "goodix_fod",
+      "ro.bootimage.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.boottime.vendor.fingerprint-default": "13362921537",
+      "ro.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.build.version.preview_sdk_fingerprint": "REL",
+      "ro.odm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.odm_dlkm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.product.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.system.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.system_ext.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.vendor.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.vendor_dlkm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "vendor.audio.feature.hfp.enable": "true"
+    },
+    "stages_passed": [
+      "STAGE_1_HAL_AND_VINTF",
+      "STAGE_3_SYSTEMUI_OVERLAY"
+    ],
+    "first_breakpoint_stage": "STAGE_2_FRAMEWORK_UDFPS_CONFIG"
+  }
+}

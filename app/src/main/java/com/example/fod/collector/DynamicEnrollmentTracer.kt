@@ -27,6 +27,9 @@ class DynamicEnrollmentTracer(
     private var inputDevicesRaw: String = ""
     private var launchMethod: String = "NONE"
     private var launchSuccess: Boolean = false
+    private var duringDisplayDump: String = ""
+    private var duringSurfaceFlingerDump: String = ""
+    private var bestSfScore: Int = -1
 
     suspend fun startCapture(
         scope: CoroutineScope,
@@ -34,6 +37,9 @@ class DynamicEnrollmentTracer(
         captureDir: File,
     ): Boolean {
         sysfsSamples.clear()
+        duringDisplayDump = ""
+        duringSurfaceFlingerDump = ""
+        bestSfScore = -1
         captureStartMs = System.currentTimeMillis()
         captureStartIso = SuCommandRunner.isoNow()
 
@@ -43,37 +49,66 @@ class DynamicEnrollmentTracer(
 
         captureHandle = runner.startLiveCapture(captureDir)
         val monitoredNodes = snapshot.discoveredHbmNodePaths.take(12)
-        if (monitoredNodes.isNotEmpty() && captureHandle != null) {
-            val batchCmd = monitoredNodes.joinToString("; ") { path ->
-                val q = SuCommandRunner.shellQuote(path)
-                "echo \"$path=\$(cat $q 2>/dev/null | tr '\\n' ' ')\""
-            }
+        if (captureHandle != null) {
+            val batchCmd = if (monitoredNodes.isNotEmpty()) {
+                monitoredNodes.joinToString("; ") { path ->
+                    val q = SuCommandRunner.shellQuote(path)
+                    "echo \"$path=\$(cat $q 2>/dev/null | tr '\\n' ' ')\""
+                }
+            } else null
             pollerJob = scope.launch(Dispatchers.IO) {
+                var tick = 0
                 while (isActive) {
                     try {
-                        val res = runner.execRoot(batchCmd, 2_000L)
-                        val offsetMs = System.currentTimeMillis() - captureStartMs
-                        if (res.isSuccess) {
-                            for (line in res.stdout.lines()) {
-                                val idx = line.indexOf('=')
-                                if (idx > 0) {
-                                    val p = line.substring(0, idx).trim()
-                                    val v = line.substring(idx + 1).trim()
-                                    val base = snapshot.hbmBaselines[p]
-                                    val changed = base != null && base != v
-                                    synchronized(sysfsSamples) {
-                                        if (sysfsSamples.size < 600 && (changed || sysfsSamples.none { it.path == p })) {
-                                            sysfsSamples.add(
-                                                SysfsTimelineSample(
-                                                    offsetMs = offsetMs,
-                                                    path = p,
-                                                    value = v,
-                                                    changedFromBaseline = changed,
+                        var hbmChangedThisTick = false
+                        if (batchCmd != null) {
+                            val res = runner.execRoot(batchCmd, 2_000L)
+                            val offsetMs = System.currentTimeMillis() - captureStartMs
+                            if (res.isSuccess) {
+                                for (line in res.stdout.lines()) {
+                                    val idx = line.indexOf('=')
+                                    if (idx > 0) {
+                                        val p = line.substring(0, idx).trim()
+                                        val v = line.substring(idx + 1).trim()
+                                        val base = snapshot.hbmBaselines[p]
+                                        val changed = base != null && base != v
+                                        if (changed) hbmChangedThisTick = true
+                                        synchronized(sysfsSamples) {
+                                            if (sysfsSamples.size < 600 && (changed || sysfsSamples.none { it.path == p })) {
+                                                sysfsSamples.add(
+                                                    SysfsTimelineSample(
+                                                        offsetMs = offsetMs,
+                                                        path = p,
+                                                        value = v,
+                                                        changedFromBaseline = changed,
+                                                    )
                                                 )
-                                            )
+                                            }
                                         }
                                     }
                                 }
+                            }
+                        }
+
+                        // Periodically sample SurfaceFlinger & Display during active enrollment (~every 2.2s or immediately on HBM transition)
+                        if (hbmChangedThisTick || tick == 10 || (tick > 10 && tick % 12 == 0)) {
+                            val sfRes = runner.execRoot(
+                                "dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'udfps|fod|hbm|lhbm|dim|alpha|brightness|display|layer' | head -n 90 || true",
+                                2_500L,
+                            )
+                            val dispRes = runner.execRoot(
+                                "dumpsys display 2>/dev/null | grep -iE 'hbm|hdr|brightness|color|state|udfps|fod' | head -n 60 || true",
+                                2_000L,
+                            )
+                            val sfOut = sfRes.stdout.trim()
+                            val score = sfOut.lines().count { l ->
+                                val ll = l.lowercase()
+                                ll.contains("udfps") || ll.contains("fod") || ll.contains("hbm") || ll.contains("dim")
+                            } + if (hbmChangedThisTick) 10 else 0
+                            if (sfOut.isNotBlank() && score >= bestSfScore) {
+                                bestSfScore = score
+                                duringSurfaceFlingerDump = sfOut.take(10_000)
+                                duringDisplayDump = dispRes.stdout.trim().take(8_000)
                             }
                         }
                     } catch (ce: CancellationException) {
@@ -81,6 +116,7 @@ class DynamicEnrollmentTracer(
                     } catch (_: Throwable) {
                         // Never crash background capture if a sysfs node disappears
                     }
+                    tick++
                     delay(220L)
                 }
             }
@@ -144,6 +180,8 @@ class DynamicEnrollmentTracer(
             challengeEvents = challengeEvents,
             enrollCallbacks = enrollCallbacks,
             errorCallbacks = errorCallbacks,
+            duringEnrollDisplayDump = duringDisplayDump,
+            duringEnrollSurfaceFlingerDump = duringSurfaceFlingerDump,
         )
     }
 

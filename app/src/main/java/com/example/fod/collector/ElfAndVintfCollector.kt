@@ -1,6 +1,7 @@
 package com.example.fod.collector
 
 import com.example.fod.elf.ElfParser
+import com.example.fod.model.BinaryStringAudit
 import com.example.fod.model.CollectorExecutionEntry
 import com.example.fod.model.ElfBinaryAudit
 import com.example.fod.model.FileMetadataEntry
@@ -68,6 +69,7 @@ class ElfAndVintfCollector {
 
         val elfAudits = mutableListOf<ElfBinaryAudit>()
         val missingDepsSummary = mutableListOf<MissingElfDependency>()
+        val binaryStrings = mutableListOf<BinaryStringAudit>()
 
         for (targetPath in prioritizedForElf) {
             val bytes = runner.readFileBytesRoot(targetPath, maxBytes = 3 * 1024 * 1024)
@@ -88,6 +90,10 @@ class ElfAndVintfCollector {
                     )
                 )
                 continue
+            }
+
+            if (binaryStrings.size < 6 && isKeyFodBinary(targetPath)) {
+                binaryStrings.add(extractFodBinaryStrings(targetPath, bytes))
             }
 
             val parsed = ElfParser.parse(bytes)
@@ -111,10 +117,7 @@ class ElfAndVintfCollector {
 
                 if (preferred != null) {
                     resolved[dep] = preferred
-                    if (isVendorBinary && preferred.startsWith("/system/lib") &&
-                        !dep.startsWith("libc") && !dep.startsWith("libdl") &&
-                        !dep.startsWith("libm") && !dep.startsWith("liblog")
-                    ) {
+                    if (isVendorBinary && preferred.startsWith("/system/lib") && !isLlndkLibrary(dep)) {
                         crossWarnings.add("Binaire vendor lié vers $preferred (risque de barrière linker VNDK sur GSI)")
                     }
                 } else {
@@ -151,6 +154,7 @@ class ElfAndVintfCollector {
             discoveredLibraries = libraries,
             elfAudits = elfAudits,
             missingDependenciesSummary = missingDepsSummary,
+            vendorFodBinaryStrings = binaryStrings,
         )
     }
 
@@ -171,7 +175,7 @@ class ElfAndVintfCollector {
         )
 
         val avcRes = runner.execRoot(
-            "(dmesg 2>/dev/null; logcat -d -b all 2>/dev/null) | grep -i 'avc:.*denied' | grep -iE 'fingerprint|biometric|fod|udfps|goodix|fpc|sysfs|display|hbm|tee|qsee|hal' | tail -n 100 || true",
+            "(dmesg 2>/dev/null; logcat -d -b all 2>/dev/null) | grep -i 'avc:.*denied' | grep -iE 'fingerprint|biometric|fod|udfps|goodix|fpc|silead|egis|qfp|sysfs_fod|sysfs_hbm|hbm|tee|qsee|hal_fingerprint|hal_biometric|hal_graphics_composer|systemui|xiaomi-touch' | tail -n 100 || true",
             9_000L,
         )
         log.add(
@@ -248,6 +252,86 @@ class ElfAndVintfCollector {
     }
 
     companion object {
+        private val LLNDK_ALLOWLIST = setOf(
+            "libc.so",
+            "libdl.so",
+            "libm.so",
+            "liblog.so",
+            "libz.so",
+            "libbinder_ndk.so",
+            "libvndksupport.so",
+            "libnativewindow.so",
+            "libsync.so",
+            "libcgrouprc.so",
+            "libandroid_net.so",
+        )
+
+        fun isLlndkLibrary(libName: String): Boolean {
+            return libName in LLNDK_ALLOWLIST ||
+                libName.startsWith("libc.") ||
+                libName.startsWith("libc++") ||
+                libName.startsWith("libclang_rt.")
+        }
+
+        fun isKeyFodBinary(path: String): Boolean {
+            val l = path.lowercase()
+            return l.contains("udfps") || l.contains("fod") ||
+                l.contains("biometrics.fingerprint-service") ||
+                l.contains("fingerprint.goodix") || l.contains("goodix")
+        }
+
+        fun extractFodBinaryStrings(path: String, bytes: ByteArray): BinaryStringAudit {
+            val sysfsDev = linkedSetOf<String>()
+            val props = linkedSetOf<String>()
+            val symbols = linkedSetOf<String>()
+            val propRegex = Regex("""^(ro|persist|sys|vendor|debug)\.[a-zA-Z0-9_.\-]{4,80}$""")
+
+            val sb = StringBuilder(128)
+            fun flushToken() {
+                if (sb.length < 5) {
+                    sb.clear()
+                    return
+                }
+                val s = sb.toString()
+                sb.clear()
+                when {
+                    s.startsWith("/sys/") || s.startsWith("/dev/") || s.startsWith("/proc/") -> {
+                        if (sysfsDev.size < 40) sysfsDev.add(s.take(180))
+                    }
+                    propRegex.matches(s) -> {
+                        if (props.size < 40) props.add(s)
+                    }
+                    else -> {
+                        val sl = s.lowercase()
+                        if (symbols.size < 40 &&
+                            (sl.contains("hbm") || sl.contains("fod") || sl.contains("udfps") ||
+                                sl.contains("dim") || sl.contains("illumination") || sl.contains("surfaceflinger") ||
+                                sl.contains("notify") || sl.contains("fingerdown") || sl.contains("touch"))
+                        ) {
+                            symbols.add(s.take(160))
+                        }
+                    }
+                }
+            }
+
+            for (b in bytes) {
+                val c = b.toInt() and 0xFF
+                if (c in 0x20..0x7E) {
+                    if (sb.length < 220) sb.append(c.toChar())
+                } else {
+                    flushToken()
+                }
+            }
+            flushToken()
+
+            return BinaryStringAudit(
+                binaryPath = path,
+                sysfsAndDevPaths = sysfsDev.toList(),
+                propertyKeys = props.toList(),
+                fodHbmSymbols = symbols.toList(),
+            )
+        }
+
         fun parseSoPathIndex(raw: String): Map<String, List<String>> {
             val map = linkedMapOf<String, MutableList<String>>()
             for (line in raw.lines()) {
