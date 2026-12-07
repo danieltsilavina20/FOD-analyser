@@ -39,8 +39,6 @@
     <string name="cd_storage_badge">Icône de statut d\'accès au stockage</string>
     <string name="cd_output_folder">Icône du répertoire de sortie</string>
     <string name="cd_analysis_action">Icône d\'analyse biométrique</string>
-    <string name="btn_import_reference_rom">Importer ROM fonctionnelle (JSON)</string>
-    <string name="btn_clear_reference_rom">Retirer la ROM de référence</string>
-    <string name="label_reference_rom_loaded">Référence chargée pour diff</string>
     <string name="label_cil_rules">Règles CIL</string>
+    <string name="label_vendor_gsi_gaps">Écarts Vendor/GSI</string>
 </resources>

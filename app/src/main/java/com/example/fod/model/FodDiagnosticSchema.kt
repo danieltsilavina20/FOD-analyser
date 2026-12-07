@@ -14,6 +14,7 @@ data class FodDiagnosticReport(
     @Json(name = "chronological_timeline") val chronologicalTimeline: List<TimelineEvent>,
     @Json(name = "finger_down_causal_trace") val fingerDownCausalTrace: FingerDownCausalTrace? = null,
     @Json(name = "avc_cil_synthesized_rules") val avcCilSynthesizedRules: List<SynthesizedCilRule> = emptyList(),
+    @Json(name = "vendor_vs_gsi_contract_gaps") val vendorVsGsiContractGaps: List<VendorVsGsiContractGap> = emptyList(),
     @Json(name = "cross_rom_diff") val crossRomDiff: CrossRomComparisonResult? = null,
     @Json(name = "verified_facts") val verifiedFacts: List<VerifiedFact>,
     @Json(name = "inaccessible_information") val inaccessibleInformation: List<InaccessibleItem>,
@@ -26,6 +27,18 @@ data class FodDiagnosticReport(
         const val SCHEMA_VERSION = "1.1.0"
     }
 }
+
+@JsonClass(generateAdapter = true)
+data class VendorVsGsiContractGap(
+    @Json(name = "id") val id: String,
+    @Json(name = "domain") val domain: String,
+    @Json(name = "severity") val severity: String,
+    @Json(name = "vendor_expectation") val vendorExpectation: String,
+    @Json(name = "gsi_observed_state") val gsiObservedState: String,
+    @Json(name = "blocking_effect") val blockingEffect: String,
+    @Json(name = "evidence_refs") val evidenceRefs: List<String>,
+    @Json(name = "gsi_actionable_fix") val gsiActionableFix: String,
+)
 
 @JsonClass(generateAdapter = true)
 data class FingerDownCausalTrace(

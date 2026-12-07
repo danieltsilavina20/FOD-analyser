@@ -128,7 +128,7 @@ class DeepFodExtensionCollector {
 
         val inspectedOverlays = mutableListOf<OverlayApkInspection>()
         for ((pkg, apkPath) in candidateApks.entries.take(10)) {
-            val keys = inspectApkArscKeys(apkPath)
+            val keys = inspectApkArscKeys(apkPath, runner)
             if (keys.isNotEmpty()) {
                 inspectedOverlays.add(
                     OverlayApkInspection(
@@ -160,6 +160,19 @@ class DeepFodExtensionCollector {
             for (check in targetChecks) {
                 add("prop_target:${check.propertyKey}=${check.configuredPath}(exists=${check.exists},readable=${check.readable})")
             }
+            allProps.entries
+                .filter { (k, _) ->
+                    val kl = k.lowercase()
+                    kl.startsWith("init.svc.fps_hal") ||
+                        kl.startsWith("persist.vendor.fingerprint.") ||
+                        kl.startsWith("persist.vendor.sys.fp.") ||
+                        kl.startsWith("persist.sys.phh.fod") ||
+                        kl.startsWith("persist.sys.udfps") ||
+                        kl.startsWith("persist.sys.hbm")
+                }
+                .sortedBy { it.key }
+                .take(25)
+                .forEach { (k, v) -> add("prop:$k=$v") }
         }
 
         return ProprietaryExtensionAudit(
@@ -270,18 +283,19 @@ class DeepFodExtensionCollector {
     }
 
     companion object {
-        private val AVC_PERMS_REGEX = Regex("""avc:\s+denied\s+\{\s*([^}]+)\s*}""")
-        private val AVC_COMM_REGEX = Regex("""\bcomm="([^"]+)"""")
-        private val AVC_NAME_REGEX = Regex("""\bname="([^"]+)"""")
-        private val AVC_DEV_REGEX = Regex("""\bdev="([^"]+)"""")
-        private val AVC_PID_REGEX = Regex("""\bpid=(\d+)""")
-        private val AVC_SCTX_REGEX = Regex("""\bscontext=(\S+)""")
-        private val AVC_TCTX_REGEX = Regex("""\btcontext=(\S+)""")
-        private val AVC_TCLASS_REGEX = Regex("""\btclass=(\S+)""")
-        private val AVC_PERM_MODE_REGEX = Regex("""\bpermissive=(\d+)""")
+        // Note: Android ICU4C Regex rejects unescaped '}' or ']' literals — keep all delimiters escaped.
+        private val AVC_PERMS_REGEX by lazy { Regex("""avc:\s+denied\s+\{\s*([^\}]+)\s*\}""") }
+        private val AVC_COMM_REGEX by lazy { Regex("""\bcomm="([^"]+)"""") }
+        private val AVC_NAME_REGEX by lazy { Regex("""\bname="([^"]+)"""") }
+        private val AVC_DEV_REGEX by lazy { Regex("""\bdev="([^"]+)"""") }
+        private val AVC_PID_REGEX by lazy { Regex("""\bpid=(\d+)""") }
+        private val AVC_SCTX_REGEX by lazy { Regex("""\bscontext=(\S+)""") }
+        private val AVC_TCTX_REGEX by lazy { Regex("""\btcontext=(\S+)""") }
+        private val AVC_TCLASS_REGEX by lazy { Regex("""\btclass=(\S+)""") }
+        private val AVC_PERM_MODE_REGEX by lazy { Regex("""\bpermissive=(\d+)""") }
 
         fun parseAvcDenialLine(line: String): ParsedAvcDenial? {
-            val permMatch = AVC_PERMS_REGEX.find(line) ?: return null
+            val permMatch = runCatching { AVC_PERMS_REGEX.find(line) }.getOrNull() ?: return null
             val sctx = AVC_SCTX_REGEX.find(line)?.groupValues?.get(1) ?: return null
             val tctx = AVC_TCTX_REGEX.find(line)?.groupValues?.get(1) ?: return null
             val tclass = AVC_TCLASS_REGEX.find(line)?.groupValues?.get(1) ?: return null
@@ -331,28 +345,54 @@ class DeepFodExtensionCollector {
             )
         }
 
-        fun inspectApkArscKeys(apkPath: String): List<String> {
+        suspend fun inspectApkArscKeys(
+            apkPath: String,
+            runner: CommandRunner? = null,
+        ): List<String> {
             val file = File(apkPath)
+            if (file.exists() && file.canRead()) {
+                val direct = inspectLocalApkArscKeys(file)
+                if (direct.isNotEmpty()) return direct
+            }
+            if (runner == null) return emptyList()
+            val apkBytes = runner.readFileBytesRoot(apkPath, maxBytes = 4 * 1024 * 1024) ?: return emptyList()
+            return runCatching {
+                java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(apkBytes)).use { zis ->
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        if (entry.name == "resources.arsc") {
+                            val bytes = readBoundedBytes(zis, 1_500_000)
+                            return@use extractFodKeysFromBuffer(bytes)
+                        }
+                        entry = zis.nextEntry
+                    }
+                    emptyList()
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        fun inspectLocalApkArscKeys(file: File): List<String> {
             if (!file.exists() || !file.canRead()) return emptyList()
             return runCatching {
                 ZipFile(file).use { zip ->
                     val arscEntry = zip.getEntry("resources.arsc") ?: return@use emptyList()
-                    val maxBytes = 1_500_000
-                    val bytes = zip.getInputStream(arscEntry).use { ins ->
-                        val out = ByteArrayOutputStream()
-                        val buf = ByteArray(16 * 1024)
-                        var total = 0
-                        while (total < maxBytes) {
-                            val read = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            total += read
-                        }
-                        out.toByteArray()
-                    }
+                    val bytes = zip.getInputStream(arscEntry).use { ins -> readBoundedBytes(ins, 1_500_000) }
                     extractFodKeysFromBuffer(bytes)
                 }
             }.getOrDefault(emptyList())
+        }
+
+        private fun readBoundedBytes(ins: java.io.InputStream, maxBytes: Int): ByteArray {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (total < maxBytes) {
+                val read = ins.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                total += read
+            }
+            return out.toByteArray()
         }
 
         fun extractFodKeysFromBuffer(bytes: ByteArray): List<String> {

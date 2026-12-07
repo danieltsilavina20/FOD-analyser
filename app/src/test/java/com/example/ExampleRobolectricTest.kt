@@ -86,6 +86,7 @@ class ExampleRobolectricTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("import_reference_rom_button").assertDoesNotExist()
         composeRule.onNodeWithTag("start_analysis_button")
             .performScrollTo()
             .assertIsDisplayed()

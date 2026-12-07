@@ -20,6 +20,7 @@ import com.example.fod.model.InaccessibleItem
 import com.example.fod.model.RankedHypothesis
 import com.example.fod.model.SynthesizedCilRule
 import com.example.fod.model.TimelineEvent
+import com.example.fod.model.VendorVsGsiContractGap
 import com.example.fod.model.VerifiedFact
 import com.example.fod.root.SuCommandRunner
 import kotlin.math.roundToLong
@@ -486,6 +487,15 @@ class FodCausalAnalyzer {
             hasRealEnrollProgress = hasRealEnrollProgress,
         )
         val crossRomDiff = referenceAnalysis?.let { CrossRomDiffEngine.compare(it, analysis) }
+        val vendorVsGsiGaps = buildVendorVsGsiContractGaps(
+            analysis = analysis,
+            hbmChanged = hbmChanged,
+            hbmFatalUiFailure = hbmFatalUiFailure,
+            hasCallbackNullError = hasCallbackNullError,
+            teeUnlabeledPersist = teeUnlabeledPersist,
+            hasRealEnrollProgress = hasRealEnrollProgress,
+            hasVendorAcquireHintOnly = hasVendorAcquireHintOnly,
+        )
 
         // 7. Ranked Hypotheses & Minimal GSI Patch Recommendations (zero vendor/boot edits)
         buildHypothesesAndGsiPatches(
@@ -499,6 +509,7 @@ class FodCausalAnalyzer {
             teeUnlabeledPersist = teeUnlabeledPersist,
             cilRules = cilRules,
             crossRomDiff = crossRomDiff,
+            vendorVsGsiGaps = vendorVsGsiGaps,
             hypotheses = hypotheses,
             patches = patches,
         )
@@ -527,7 +538,7 @@ class FodCausalAnalyzer {
         val summaryFr = if (firstBreakpoint.breakpointDetected) {
             "Point de rupture identifié à l'étage ${firstBreakpoint.stageId} (${firstBreakpoint.layer}) : ${firstBreakpoint.rootCauseSummary}"
         } else {
-            "Chaîne FOD vérifiée sans point de rupture bloquant (${verifiedFacts.size} faits vérifiés, ${hypotheses.size} pistes)."
+            "Chaîne FOD vérifiée sans point de rupture bloquant (${verifiedFacts.size} faits vérifiés, ${vendorVsGsiGaps.size} écart(s) Vendor/GSI)."
         }
 
         val signature = ComparisonSignature(
@@ -573,6 +584,7 @@ class FodCausalAnalyzer {
             chronologicalTimeline = timeline,
             fingerDownCausalTrace = fingerDownTrace,
             avcCilSynthesizedRules = cilRules,
+            vendorVsGsiContractGaps = vendorVsGsiGaps,
             crossRomDiff = crossRomDiff,
             verifiedFacts = verifiedFacts,
             inaccessibleInformation = inaccessibleItems,
@@ -702,6 +714,213 @@ class FodCausalAnalyzer {
         )
     }
 
+    private fun buildVendorVsGsiContractGaps(
+        analysis: FodSystemAnalysis,
+        hbmChanged: Boolean,
+        hbmFatalUiFailure: Boolean,
+        hasCallbackNullError: Boolean,
+        teeUnlabeledPersist: Boolean,
+        hasRealEnrollProgress: Boolean,
+        hasVendorAcquireHintOnly: Boolean,
+    ): List<VendorVsGsiContractGap> {
+        val gaps = mutableListOf<VendorVsGsiContractGap>()
+        val trace = analysis.dynamicEnrollmentTrace
+        val vendorSysfsRefs = analysis.nativeBinariesElf.vendorFodBinaryStrings
+            .flatMap { it.sysfsAndDevPaths }
+            .filter {
+                val l = it.lowercase()
+                l.contains("hbm") || l.contains("fod") || l.contains("disp_param") || l.contains("dimlayer") || l.contains("brightness")
+            }
+            .distinct()
+        val liveKernelHbmNodes = (analysis.displayHbmPowerAod.hbmAndFodSysfsNodes + analysis.displayHbmPowerAod.drmDisplayNodes)
+            .filter { it.readable && !it.path.endsWith("/fod_test") && (it.path.contains("hbm", true) || it.path.contains("fod", true) || it.path.endsWith("disp_param")) }
+            .map { "${it.path}(val=${it.value},label=${it.selinuxLabel})" }
+            .distinct()
+
+        val brokenTargets = analysis.proprietaryExtensionAudit?.propTargetPathChecks?.filter { !it.exists }.orEmpty()
+        val hasNullHbmData = analysis.displayHbmPowerAod.dumpsysDisplayExcerpt.contains("mHbmData=null", ignoreCase = true)
+        val udfpsCustomFalse = analysis.systemProperties.fodUdfpsProps.entries.any {
+            it.key.contains("udfps", true) && it.value.equals("false", ignoreCase = true)
+        }
+
+        // 1. HBM / Display HAL bridge contract gap
+        if (brokenTargets.isNotEmpty() || hasNullHbmData || hbmFatalUiFailure || (trace.enrollmentAttempted && !hbmChanged)) {
+            val expectedNodes = (vendorSysfsRefs + liveKernelHbmNodes).distinct().take(6)
+            val observedParts = buildList {
+                if (brokenTargets.isNotEmpty()) {
+                    add(brokenTargets.joinToString("; ") { "${it.propertyKey}=${it.configuredPath} -> ENOENT" })
+                }
+                if (hasNullHbmData) add("DisplayDeviceConfig: mHbmData=null")
+                if (udfpsCustomFalse) add("persist.sys.udfps.custom=false")
+                if (hbmFatalUiFailure) add("UdfpsDisplayMode/SurfaceView: échec activation HBM (onDisabled is null / disconnect -19)")
+                if (trace.enrollmentAttempted && !hbmChanged) add("hbm_sysfs_timeline: 0 transition pendant l'appui")
+            }
+            gaps.add(
+                VendorVsGsiContractGap(
+                    id = "GAP_HBM_DISPLAY_BRIDGE",
+                    domain = "HBM_DISPLAY_BRIDGE",
+                    severity = "CRITICAL",
+                    vendorExpectation = if (expectedNodes.isNotEmpty()) {
+                        "Le binaire/noyau vendor attend le contrôle HBM via : ${expectedNodes.joinToString(", ")}"
+                    } else {
+                        "Le capteur optique vendor exige un basculement HBM maximal + couche dimlayer pendant l'appui FOD."
+                    },
+                    gsiObservedState = observedParts.joinToString(" | ").ifBlank { "Aucun nœud HBM activé côté GSI." },
+                    blockingEffect = "Le panneau AMOLED ne passe pas en mode HBM sous le doigt : le capteur optique ne reçoit pas assez de lumière pour valider les crêtes.",
+                    evidenceRefs = listOf(
+                        "proprietary_extension_audit.prop_target_path_checks",
+                        "native_binaries_elf.vendor_fod_binary_strings",
+                        "display_hbm_power_aod.dumpsys_display_excerpt",
+                        "dynamic_enrollment_trace.hbm_sysfs_timeline",
+                    ),
+                    gsiActionableFix = "Configurer persist.sys.hbmservice_file (ou le pont UdfpsDisplayMode côté system_ext) vers le nœud noyau réel (${liveKernelHbmNodes.firstOrNull()?.substringBefore('(') ?: vendorSysfsRefs.firstOrNull() ?: "hbm/disp_param"}) et fournir les seuils HBM dans DisplayDeviceConfig.",
+                )
+            )
+        }
+
+        // 2. UDFPS Callback / SystemUI Overlay contract gap
+        val bqDisconnect = trace.logcatMatchedLines.any {
+            it.contains("BufferQueueProducer", true) && (it.contains("not connected", true) || it.contains("error -19", true))
+        }
+        val sysUiMissingKeys = analysis.udfpsAndSensor.systemUiUdfpsConfigs.isEmpty() ||
+            !analysis.udfpsAndSensor.frameworkResUdfpsConfigs.values.any { it.contains("config_udfps_hbm_type", true) }
+        if (hasCallbackNullError || bqDisconnect || (sysUiMissingKeys && analysis.udfpsAndSensor.udfpsSensorLocations.isNotEmpty())) {
+            val observedParts = buildList {
+                if (hasCallbackNullError) add("FingerprintCallback: sendUdfpsPointerDown/Up callback null | UdfpsDisplayMode: onDisabled is null")
+                if (bqDisconnect) add("BufferQueueProducer[UdfpsControllerOverlay]: disconnect: not connected / Error -19 (NO_INIT)")
+                if (analysis.udfpsAndSensor.systemUiUdfpsConfigs.isEmpty()) add("systemui_udfps_configs vide")
+                val fwKeys = analysis.udfpsAndSensor.frameworkResUdfpsConfigs.keys.joinToString(",")
+                if (fwKeys.isNotBlank()) add("framework_res détecté=[$fwKeys]")
+            }
+            val coords = analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull()?.let {
+                "${it.xPx ?: "?"},${it.yPx ?: "?"},${it.radiusPx ?: "?"}"
+            } ?: "non résolues"
+            gaps.add(
+                VendorVsGsiContractGap(
+                    id = "GAP_UDFPS_CALLBACK_OVERLAY",
+                    domain = "UDFPS_CALLBACK_OVERLAY",
+                    severity = "CRITICAL",
+                    vendorExpectation = "SystemUI/Settings GSI doit enregistrer IUdfpsOverlayController + UdfpsDisplayMode pour la géométrie ($coords) et maintenir la SurfaceView d'illumination connectée.",
+                    gsiObservedState = observedParts.joinToString(" | "),
+                    blockingEffect = "Rupture de contrat Binder/UI : l'événement fingerDown est reçu par le HAL mais aucun callback UDFPS actif ni surface d'illumination n'est attaché.",
+                    evidenceRefs = listOf(
+                        "dynamic_enrollment_trace.binder_error_breakdown",
+                        "dynamic_enrollment_trace.error_callbacks",
+                        "udfps_and_sensor.systemui_udfps_configs",
+                    ),
+                    gsiActionableFix = "Ajouter un RRO SystemUI/Framework dans /product ou /system_ext déclarant config_udfps_sensor_location/props, config_udfps_hbm_type, config_udfps_illumination_transition_ms, et aligner le pont UdfpsController GSI.",
+                )
+            )
+        }
+
+        // 3. Proprietary Extension / HWService / VINTF / Compat HAL gap
+        val hwSvcDenials = analysis.selinuxPermissions.avcDenialsMatched.filter {
+            it.contains("hwservice_manager", true) || it.contains("default_android_hwservice", true) || it.contains("IFingerprint", true)
+        }
+        val unregisteredVintfHals = analysis.halVintfBinder.hidlInterfaces.filter {
+            it.status.contains("not_registered_vintf", true) || it.status == "N"
+        }
+        val conflictingCompatProps = analysis.systemProperties.fingerprintProps.entries
+            .filter { (k, _) ->
+                val kl = k.lowercase()
+                kl.contains("fps_hal") && (kl.contains("oplus") || kl.contains("oppo") || kl.contains("compat"))
+            }
+            .map { "${it.key}=${it.value}" }
+        val extIfaces = analysis.proprietaryExtensionAudit?.vendorExtensionInterfaces.orEmpty()
+
+        if (hwSvcDenials.isNotEmpty() || unregisteredVintfHals.isNotEmpty() || conflictingCompatProps.isNotEmpty() ||
+            analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()
+        ) {
+            val expected = buildList {
+                if (unregisteredVintfHals.isNotEmpty()) {
+                    add("Manifest vendor déclare : ${unregisteredVintfHals.joinToString { it.interfaceName }}")
+                }
+                if (extIfaces.isNotEmpty()) {
+                    add("Extensions HAL détectées : ${extIfaces.take(4).joinToString()}")
+                }
+            }.joinToString(" ; ").ifBlank { "Enregistrement HIDL/AIDL complet + accès aux hwservices d'extension optique vendor." }
+
+            val observed = buildList {
+                if (hwSvcDenials.isNotEmpty()) add("SELinux hwservice_manager denied (${hwSvcDenials.size}x) : ${hwSvcDenials.first().take(180)}")
+                if (unregisteredVintfHals.isNotEmpty()) add("lshal indique not_registered_vintf (N) dans le manifest/matrix GSI")
+                if (conflictingCompatProps.isNotEmpty()) add("Services compat OEM GSI parasites : ${conflictingCompatProps.joinToString()}")
+                if (analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) {
+                    add("DT_NEEDED manquantes : ${analysis.nativeBinariesElf.missingDependenciesSummary.joinToString { it.missingLibrary }}")
+                }
+            }.joinToString(" | ")
+
+            gaps.add(
+                VendorVsGsiContractGap(
+                    id = "GAP_HAL_VINTF_EXTENSION",
+                    domain = "HAL_VINTF_EXTENSION",
+                    severity = if (hwSvcDenials.isNotEmpty() || analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) "CRITICAL" else "HIGH",
+                    vendorExpectation = expected,
+                    gsiObservedState = observed,
+                    blockingEffect = "Les extensions propriétaires biométriques (ex. IFingerprintOptical / IGoodixFingerprintDaemon) ne sont pas reconnues ou sont bloquées par hwservice_contexts/VINTF côté GSI.",
+                    evidenceRefs = listOf(
+                        "hal_vintf_binder.hidl_interfaces",
+                        "selinux_permissions.avc_denials_matched",
+                        "proprietary_extension_audit.vendor_extension_interfaces",
+                    ),
+                    gsiActionableFix = "Déclarer les interfaces vendor dans /system_ext/etc/vintf/compatibility_matrix.xml, mapper l'extension dans hwservice_contexts + system_ext_sepolicy.cil, et désactiver les services compat d'autres constructeurs.",
+                )
+            )
+        }
+
+        // 4. TEE / Persist / Firmware SELinux denials
+        val sfFirmwareDenial = analysis.selinuxPermissions.avcDenialsMatched.any {
+            it.contains("surfaceflinger", true) && (it.contains("vendor_firmware_file", true) || it.contains("firmware", true))
+        }
+        val teeAvcs = analysis.selinuxPermissions.avcDenialsMatched.filter {
+            it.contains("qseecom", true) || it.contains("u:r:tee:", true) || it.contains("unlabeled", true) || it.contains("vendor_firmware_file", true)
+        }
+        if (teeUnlabeledPersist || sfFirmwareDenial || teeAvcs.isNotEmpty()) {
+            gaps.add(
+                VendorVsGsiContractGap(
+                    id = "GAP_TEE_PERSIST_SELINUX",
+                    domain = "TEE_PERSIST_SELINUX",
+                    severity = if (teeUnlabeledPersist) "CRITICAL" else "HIGH",
+                    vendorExpectation = "qseecomd (u:r:tee:s0) doit accéder à /mnt/vendor/persist étiqueté correctement, et SurfaceFlinger doit lire les firmwares/calibration affichage sans refus avc.",
+                    gsiObservedState = teeAvcs.take(3).joinToString(" | ").ifBlank { "/mnt/vendor/persist étiqueté unlabeled sous GSI." },
+                    blockingEffect = "Le TEE TrustZone et la pile graphique subissent des refus SELinux au montage/accès calibration FOD.",
+                    evidenceRefs = listOf(
+                        "selinux_permissions.avc_denials_matched",
+                        "tee_detailed_audit.persist_and_vendor_labels",
+                        "avc_cil_synthesized_rules",
+                    ),
+                    gsiActionableFix = "Appliquer les règles CIL générées dans avc_cil_synthesized_rules au fichier /system_ext/etc/selinux/system_ext_sepolicy.cil et corriger le file_context de /mnt/vendor/persist côté GSI.",
+                )
+            )
+        }
+
+        // 5. Enrollment completion gap (onAcquired without onEnrollResult)
+        if (trace.enrollmentAttempted && !hasRealEnrollProgress) {
+            val preStats = DynamicEnrollmentTracer.extractPrintsStats(trace.preEnrollFingerprintDumpsys) ?: "inconnu"
+            val postStats = DynamicEnrollmentTracer.extractPrintsStats(trace.postEnrollFingerprintDumpsys) ?: "inconnu"
+            gaps.add(
+                VendorVsGsiContractGap(
+                    id = "GAP_ENROLL_COMPLETION",
+                    domain = "ENROLL_COMPLETION",
+                    severity = "CRITICAL",
+                    vendorExpectation = "Après appui tactile et illumination HBM, le HAL doit retourner onEnrollResult(remaining=N..0) et incrémenter le compteur d'empreintes.",
+                    gsiObservedState = if (hasVendorAcquireHintOnly) {
+                        "Indices vendor onAcquired uniquement (${trace.enrollCallbacks.count { it.contains("onAcquired", true) }}x), 0 onEnrollResult, dumpsys prints: ($preStats) -> ($postStats)."
+                    } else {
+                        "0 onEnrollResult et 0 progression dans dumpsys ($preStats -> $postStats)."
+                    },
+                    blockingEffect = "Le HAL capteur détecte le doigt physiquement mais rejette l'acquisition optique sans produire de modèle biométrique.",
+                    evidenceRefs = listOf(
+                        "dynamic_enrollment_trace.enroll_callbacks",
+                        "dynamic_enrollment_trace.enrollment_progress_steps",
+                    ),
+                    gsiActionableFix = "Corriger en priorité GAP_HBM_DISPLAY_BRIDGE, GAP_UDFPS_CALLBACK_OVERLAY et GAP_TEE_PERSIST_SELINUX pour que le capteur lise une image nette.",
+                )
+            )
+        }
+
+        return gaps
+    }
+
     private fun buildHypothesesAndGsiPatches(
         analysis: FodSystemAnalysis,
         firstBreakpoint: FirstBreakpointAnalysis,
@@ -713,6 +932,7 @@ class FodCausalAnalyzer {
         teeUnlabeledPersist: Boolean,
         cilRules: List<SynthesizedCilRule>,
         crossRomDiff: CrossRomComparisonResult?,
+        vendorVsGsiGaps: List<VendorVsGsiContractGap>,
         hypotheses: MutableList<RankedHypothesis>,
         patches: MutableList<GsiPatchRecommendation>,
     ) {
@@ -931,6 +1151,37 @@ class FodCausalAnalyzer {
                     proposedChange = crossRomDiff.priorityGsiFixes.joinToString("\n"),
                     verificationSteps = listOf(
                         "Inspecter la section cross_rom_diff de fod_diagnostic_report.json pour vérifier la parité des propriétés, HAL et overlays",
+                    ),
+                )
+            )
+        }
+
+        val extGap = vendorVsGsiGaps.firstOrNull { it.id == "GAP_HAL_VINTF_EXTENSION" }
+        if (extGap != null) {
+            hypotheses.add(
+                RankedHypothesis(
+                    id = "HYP_VENDOR_EXTENSION_CONTRACT_GAP",
+                    rank = 1,
+                    confidenceScore = 0.91,
+                    title = "Rupture de contrat extension HAL / VINTF entre Vendor et GSI",
+                    explanation = "${extGap.vendorExpectation} État GSI : ${extGap.gsiObservedState}",
+                    supportingEvidence = listOf(extGap.blockingEffect, extGap.gsiObservedState),
+                    contradictingEvidence = emptyList(),
+                    verificationCommand = "lshal | grep -iE 'fingerprint|goodix|fpc'; dmesg | grep -i 'hwservice'",
+                )
+            )
+            patches.add(
+                GsiPatchRecommendation(
+                    id = "PATCH_GSI_EXTENSION_CONTRACT",
+                    priority = extGap.severity,
+                    targetPartitionScope = "system_ext",
+                    title = "Aligner les extensions HAL & VINTF côté system_ext vis-à-vis du vendor",
+                    rationale = extGap.blockingEffect,
+                    patchType = "SYSTEM_EXT_VINTF_AND_HWSERVICE",
+                    exactTarget = "/system_ext/etc/vintf/compatibility_matrix.xml & /system_ext/etc/selinux/hwservice_contexts",
+                    proposedChange = extGap.gsiActionableFix,
+                    verificationSteps = listOf(
+                        "Vérifier l'absence de 'not_registered_vintf (N)' dans lshal et 0 refus hwservice_manager",
                     ),
                 )
             )

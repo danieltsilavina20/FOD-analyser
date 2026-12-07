@@ -298,6 +298,88 @@ class FodDiagnosticEngineTest {
         assertEquals("com.android.settings", resolved["6369"])
     }
 
+    @Test
+    fun `getprop and prints stats regexes parse standard output without unescaped ICU brackets`() {
+        val props = StaticSystemCollector.parseGetprop(
+            "[persist.sys.hbmservice_file]: [/sys/class/backlight/panel0-backlight/hbm_mode]\n" +
+                "[persist.vendor.fingerprint.sensor_location]: [540|1810|95]"
+        )
+        assertEquals("/sys/class/backlight/panel0-backlight/hbm_mode", props["persist.sys.hbmservice_file"])
+        assertEquals("540|1810|95", props["persist.vendor.fingerprint.sensor_location"])
+
+        val prints = DynamicEnrollmentTracer.extractPrintsStats("prints: [enroll=0, count=0]")
+        assertEquals("enroll=0, count=0", prints)
+    }
+
+    @Test
+    fun `causal analyzer produces standalone vendor_vs_gsi_contract_gaps without reference ROM`() {
+        val gsiAnalysis = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = listOf(
+                TouchEventSample("10.100", "/dev/input/event2", "EV_KEY", "BTN_TOUCH", "DOWN", "BTN_TOUCH DOWN"),
+                TouchEventSample("10.400", "/dev/input/event2", "EV_KEY", "BTN_TOUCH", "UP", "BTN_TOUCH UP"),
+            ),
+            hbmChanged = false,
+            enrollCallbacks = listOf("10.200 2075 2075 D GF_HAL: onAcquired(7, 22)"),
+        ).let { base ->
+            base.copy(
+                systemProperties = base.systemProperties.copy(
+                    fingerprintProps = base.systemProperties.fingerprintProps + mapOf(
+                        "init.svc.fps_hal.oplus.compat" to "stopped"
+                    ),
+                    fodUdfpsProps = base.systemProperties.fodUdfpsProps + mapOf(
+                        "persist.sys.hbmservice_file" to "/sys/class/backlight/panel0-backlight/hbm_mode",
+                        "persist.sys.udfps.custom" to "false",
+                    ),
+                ),
+                halVintfBinder = base.halVintfBinder.copy(
+                    hidlInterfaces = listOf(
+                        HalInterfaceEntry(
+                            "vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default",
+                            "DM,FC",
+                            "not_registered_vintf (N)",
+                            "2075",
+                            "DM,FC N vendor.goodix...",
+                        )
+                    )
+                ),
+                selinuxPermissions = base.selinuxPermissions.copy(
+                    avcDenialsMatched = listOf(
+                        "type=1400 audit(0.0:1): avc: denied { search } for comm=\"qseecomd\" name=\"persist\" scontext=u:r:tee:s0 tcontext=u:object_r:unlabeled:s0 tclass=dir permissive=0",
+                        "type=1400 audit(0.0:2): avc: denied { find } for pid=2075 interface=com.fingerprints.extension::IFingerprintOptical scontext=u:r:hal_fingerprint_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0",
+                    )
+                ),
+                displayHbmPowerAod = base.displayHbmPowerAod.copy(
+                    dumpsysDisplayExcerpt = "DisplayDeviceConfig{ mHbmData=null }",
+                ),
+                proprietaryExtensionAudit = ProprietaryExtensionAudit(
+                    propTargetPathChecks = listOf(
+                        PropTargetCheck("persist.sys.hbmservice_file", "/sys/class/backlight/panel0-backlight/hbm_mode", false, false, "ENOENT_missing_target"),
+                    ),
+                    vendorExtensionInterfaces = listOf("vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default"),
+                ),
+                dynamicEnrollmentTrace = base.dynamicEnrollmentTrace.copy(
+                    logcatMatchedLines = listOf(
+                        "10.150 6369 6369 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                        "10.160 2996 2996 W UdfpsDisplayMode: disable | onDisabled is null",
+                        "10.170 2996 2996 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
+                    ),
+                    errorCallbacks = listOf("10.150 6369 6369 E FingerprintCallback: sendUdfpsPointerDown, callback null"),
+                    binderErrorBreakdown = listOf("10.150 6369 6369 E FingerprintCallback: sendUdfpsPointerDown, callback null"),
+                ),
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(gsiAnalysis)
+        val gapIds = report.vendorVsGsiContractGaps.map { it.id }
+        assertTrue(gapIds.contains("GAP_HBM_DISPLAY_BRIDGE"))
+        assertTrue(gapIds.contains("GAP_UDFPS_CALLBACK_OVERLAY"))
+        assertTrue(gapIds.contains("GAP_HAL_VINTF_EXTENSION"))
+        assertTrue(gapIds.contains("GAP_TEE_PERSIST_SELINUX"))
+        assertTrue(gapIds.contains("GAP_ENROLL_COMPLETION"))
+        assertTrue(report.crossRomDiff == null)
+    }
+
     private fun baseAnalysis(
         missingLibs: List<MissingElfDependency>,
         touchEvents: List<TouchEventSample>,

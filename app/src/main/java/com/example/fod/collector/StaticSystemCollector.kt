@@ -206,7 +206,7 @@ class StaticSystemCollector(
             val kl = k.lowercase()
             var any = false
             if (kl.contains("biometric")) { biometric[k] = v; any = true }
-            if (kl.contains("fingerprint") || kl.contains("fp.") || kl.contains(".fp")) { fingerprint[k] = v; any = true }
+            if (kl.contains("fingerprint") || kl.contains("fp.") || kl.contains(".fp") || kl.contains("fps_hal")) { fingerprint[k] = v; any = true }
             if (kl.contains("fod") || kl.contains("udfps") || kl.contains("optical") || kl.contains("ultrasonic") || kl.contains("goodix") || kl.contains("fpc") || kl.contains("silead")) {
                 fodUdfps[k] = v; any = true
             }
@@ -829,7 +829,7 @@ class StaticSystemCollector(
     companion object {
         fun parseGetprop(raw: String): Map<String, String> {
             val map = linkedMapOf<String, String>()
-            val regex = Regex("""^\[([^\]]+)\]: \[(.*)]$""")
+            val regex = Regex("""^\[([^\]]+)\]: \[(.*)\]$""")
             for (line in raw.lines()) {
                 val match = regex.matchEntire(line.trim()) ?: continue
                 map[match.groupValues[1]] = match.groupValues[2]

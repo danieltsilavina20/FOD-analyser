@@ -333,7 +333,7 @@ class DynamicEnrollmentTracer(
 
         fun extractPrintsStats(dumpsys: String): String? {
             if (dumpsys.isBlank()) return null
-            val match = Regex("""prints:\s*\[([^\]]+)]""").find(dumpsys) ?: return null
+            val match = Regex("""prints:\s*\[([^\]]+)\]""").find(dumpsys) ?: return null
             return match.groupValues[1].trim()
         }
 

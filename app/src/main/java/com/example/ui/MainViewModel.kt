@@ -8,7 +8,6 @@ import android.provider.Settings
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.fod.analyzer.CrossRomDiffEngine
 import com.example.fod.analyzer.FodCausalAnalyzer
 import com.example.fod.collector.DynamicEnrollmentTracer
 import com.example.fod.collector.ElfAndVintfCollector
@@ -56,8 +55,6 @@ data class AnalyzerUiState(
     val androidLabel: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
     val isGsiSuspected: Boolean? = null,
     val previousCrashNotice: String? = null,
-    val loadedReferenceRomLabel: String? = null,
-    val referenceRomError: String? = null,
     val phase: AnalyzerPhase = AnalyzerPhase.Idle,
 )
 
@@ -102,45 +99,11 @@ class MainViewModel(
 
     private var lastRootCheck = RootCheckResult(false, "non vérifié", null)
     private var currentSnapshot: StaticAuditSnapshot? = null
-    private var referenceAnalysis: FodSystemAnalysis? = null
     private var timerJob: Job? = null
 
     init {
         runCatching { refreshRootStatus() }
         runCatching { refreshStorageStatus() }
-    }
-
-    fun loadReferenceSystemAnalysis(jsonText: String, fileName: String?) {
-        viewModelScope.launch {
-            val parsed = withContext(Dispatchers.Default) {
-                CrossRomDiffEngine.parseReferenceAnalysis(jsonText)
-            }
-            if (parsed != null) {
-                referenceAnalysis = parsed
-                val romTag = if (parsed.metadata.isGsiDetected) "GSI" else "Stock/Custom"
-                val label = "${parsed.metadata.deviceCodename} • Android ${parsed.metadata.androidRelease} ($romTag)" +
-                    (fileName?.let { " • $it" } ?: "")
-                _uiState.update {
-                    it.copy(
-                        loadedReferenceRomLabel = label,
-                        referenceRomError = null,
-                    )
-                }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        referenceRomError = "Fichier invalide : sélectionnez un fod_system_analysis.json généré par FOD Analyzer.",
-                    )
-                }
-            }
-        }
-    }
-
-    fun clearReferenceSystemAnalysis() {
-        referenceAnalysis = null
-        _uiState.update {
-            it.copy(loadedReferenceRomLabel = null, referenceRomError = null)
-        }
     }
 
     fun refreshStorageStatus() {
@@ -289,9 +252,8 @@ class MainViewModel(
                     teeDetailedAudit = snapshot.teeDetailedAudit,
                 )
 
-                val refSnapshot = referenceAnalysis
                 val diagnosticReport = withContext(Dispatchers.Default) {
-                    causalAnalyzer.analyze(fullAnalysis, refSnapshot)
+                    causalAnalyzer.analyze(fullAnalysis)
                 }
                 val exportOutcome = exporter.exportToSdcard(fullAnalysis, diagnosticReport)
 
