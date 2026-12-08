@@ -74,9 +74,14 @@ class DynamicEnrollmentTracer(
         )
         val (duringSf, duringDisp) = selectBestSfAndDisplaySnapshot(rawOutput?.surfaceFlingerSnapshotsRaw.orEmpty())
 
+        val pidMap = parsePidProcessMap(rawOutput?.pidProcessMapRaw.orEmpty())
+
         val challengeEvents = logcatLines.filter { l ->
             val ll = l.lowercase()
-            ll.contains("challenge") || ll.contains("generatechallenge") || ll.contains("hat") || ll.contains("preenroll") || ll.contains("qsee")
+            ll.contains("challenge") || ll.contains("generatechallenge") || ll.contains("hat") ||
+                ll.contains("preenroll") || ll.contains("qsee") ||
+                ll.contains("fingerprintenrollclient") || ll.contains("fingerprint_enroll") ||
+                ll.contains("[caentry]") || ll.contains("invokecommand")
         }.take(80)
 
         val enrollCallbacks = logcatLines.filter { l ->
@@ -98,12 +103,13 @@ class DynamicEnrollmentTracer(
 
         val binderErrors = logcatLines.filter { l ->
             val ll = l.lowercase()
-            !isSelfNoise(ll) && (
+            !isSelfNoise(ll) &&
+                isFodRelevantBinderLine(l, pidMap) && (
                 ll.contains("callback null") || ll.contains("ondisabled is null") ||
                     ll.contains("bufferqueueproducer") || ll.contains("deadobject") ||
                     ll.contains("transactiontoolarge") || ll.contains("ipcthreadstate") ||
                     ll.contains("hwservicemanager") || ll.contains("servicemanager") ||
-                    ll.contains("binder") && (ll.contains("error") || ll.contains("failed") || ll.contains("denied"))
+                    (ll.contains("binder") && (ll.contains("error") || ll.contains("failed") || ll.contains("denied")))
                 )
         }.take(80)
 
@@ -172,6 +178,37 @@ class DynamicEnrollmentTracer(
                 lowerLine.contains("above allowed toast quota") ||
                 lowerLine.contains("live_logcat") ||
                 lowerLine.contains("live_sysfs")
+        }
+
+        private val FOD_BINDER_KEYWORDS = listOf(
+            "fingerprint", "biometric", "udfps", "fod", "goodix", "qsee", "tee",
+            "surfaceflinger", "bufferqueueproducer", "hwservice", "deadobject", "gf_hal",
+        )
+
+        private val FOD_RELEVANT_PROCESS_KEYWORDS = listOf(
+            "fingerprint", "biometric", "settings", "systemui", "system_server",
+            "surfaceflinger", "goodix", "qsee", "tee", "hwservice", "servicemanager",
+            "fpc", "silead", "egis",
+        )
+
+        fun isFodRelevantBinderLine(line: String, pidProcessMap: Map<String, String>): Boolean {
+            val ll = line.lowercase()
+            if (FOD_BINDER_KEYWORDS.any { ll.contains(it) }) return true
+            val pid = LOGCAT_PID_REGEX.find(line)?.groupValues?.get(1)
+            val procName = pid?.let { pidProcessMap[it] }?.lowercase()
+            if (ll.contains("ipcthreadstate") && ll.contains("oneway function results")) {
+                return procName != null && FOD_RELEVANT_PROCESS_KEYWORDS.any { procName.contains(it) }
+            }
+            if (procName != null && FOD_RELEVANT_PROCESS_KEYWORDS.none { procName.contains(it) }) {
+                if (procName.contains("gms") || procName.contains("vending") ||
+                    procName.contains("facebook") || procName.contains("telegram") ||
+                    procName.contains("nekogram") || procName.contains("chrome") ||
+                    procName.contains("whatsapp") || procName.contains("launcher")
+                ) {
+                    return false
+                }
+            }
+            return true
         }
 
         fun parseFilteredLogcat(raw: String): List<String> {
@@ -302,7 +339,7 @@ class DynamicEnrollmentTracer(
             return bestSf to bestDisp
         }
 
-        fun resolvePidsFromSnapshot(psRaw: String, logLines: List<String>): Map<String, String> {
+        fun parsePidProcessMap(psRaw: String): Map<String, String> {
             val psMap = linkedMapOf<String, String>()
             var pidFirstFormat = false
             for (line in psRaw.lines()) {
@@ -331,6 +368,11 @@ class DynamicEnrollmentTracer(
                     psMap[pidToken] = name.take(160)
                 }
             }
+            return psMap
+        }
+
+        fun resolvePidsFromSnapshot(psRaw: String, logLines: List<String>): Map<String, String> {
+            val psMap = parsePidProcessMap(psRaw)
 
             val referencedPids = linkedSetOf<String>()
             val avcPidRegex = Regex("""\bpid=(\d+)""")

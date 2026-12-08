@@ -497,6 +497,87 @@ class FodDiagnosticEngineTest {
         assertEquals("ENROLLED_WITHOUT_LIVE_TRACE", report.executiveSummary.overallStatus)
     }
 
+    @Test
+    fun `causal analyzer avoids false failures on working Android 17 Xiaomi AIDL FOD ROM with UI artifacts and GMS or app noise`() {
+        val nekogramAvc = com.example.fod.collector.DeepFodExtensionCollector.parseAvcDenialLine(
+            "[32774.228] type=1400 audit(0.0:1): avc: denied { relabelfrom } for comm=\"cacheClearQueue\" name=\"a.jpg\" scontext=u:r:untrusted_app_34:s0 tcontext=u:object_r:media_rw_data_file:s0 tclass=file permissive=0 app=tw.nekomimi.nekogram"
+        )!!
+        val workingTucana = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = listOf(
+                TouchEventSample("35210.587", "/dev/input/event4", "EV_KEY", "BTN_TOUCH", "DOWN", "BTN_TOUCH=DOWN"),
+                TouchEventSample("35211.053", "/dev/input/event4", "EV_KEY", "BTN_TOUCH", "UP", "BTN_TOUCH=UP"),
+            ),
+            hbmChanged = true,
+            enrollCallbacks = listOf(
+                "1796703840.338  1480  1480 D FingerprintHal: fingerprint_enroll",
+                "1796703840.908  1480  1688 D FingerprintHal: [goodixExtCmd] set HBM and CYAN status : 1",
+                "1796703841.337  1480  1663 D android.hardware.biometrics.fingerprint-service.xiaomi: onEnrollResult(fid=-414513504, gid=0, rem=14)",
+            ),
+        ).let { base ->
+            base.copy(
+                metadata = base.metadata.copy(isGsiDetected = false, androidRelease = "17", androidSdk = 37),
+                udfpsAndSensor = base.udfpsAndSensor.copy(
+                    udfpsSensorLocations = listOf(
+                        UdfpsLocationEntry("dumpsys_line", null, null, null, null, "udfpsTransitionToFullShadeProgress: 0.0"),
+                        UdfpsLocationEntry("prop:persist.vendor.fingerprint.sensor_location", "0", 540, 1810, 95, "540|1810|95"),
+                    )
+                ),
+                halVintfBinder = base.halVintfBinder.copy(
+                    aidlServices = listOf(
+                        AidlServiceEntry("android.hardware.biometrics.fingerprint.IFingerprint/default", "1 android.hardware.biometrics.fingerprint.IFingerprint/default")
+                    ),
+                ),
+                selinuxPermissions = base.selinuxPermissions.copy(
+                    avcDenialsMatched = emptyList(),
+                    parsedAvcDenials = listOf(nekogramAvc),
+                ),
+                dynamicEnrollmentTrace = base.dynamicEnrollmentTrace.copy(
+                    challengeEvents = emptyList(),
+                    logcatMatchedLines = listOf(
+                        "1796703835.776  3057  4268 I libbinder.IPCThreadState: oneway function results for code 1 on binder at 0xb400007d1805c020 will be dropped but finished with status UNKNOWN_TRANSACTION and reply parcel size 80",
+                        "1796703840.336  1627  2291 D BiometricScheduler: [Started] {[33] com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintEnrollClient, proto=2, owner=com.android.settings}",
+                        "1796703840.338  1480  1480 D FingerprintHal: fingerprint_enroll",
+                        "1796703840.344  1480  1480 D [GF_HAL][HalContext]: [invokeCommand] err = 0, errno = GF_SUCCESS",
+                        "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                        "1796703841.237  2381  2381 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
+                        "1796703841.237  2381  2381 E Surface : Surface failed to disconnect. Cleaning up internals anyway. Error -19 (NO_INIT).",
+                        "1796703841.241  2381  2381 W UdfpsDisplayMode: disable | onDisabled is null",
+                        "1796703841.337  1480  1663 D android.hardware.biometrics.fingerprint-service.xiaomi: onEnrollResult(fid=-414513504, gid=0, rem=14)",
+                    ),
+                    errorCallbacks = listOf(
+                        "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                        "1796703841.237  2381  2381 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
+                        "1796703841.237  2381  2381 E Surface : Surface failed to disconnect. Cleaning up internals anyway. Error -19 (NO_INIT).",
+                        "1796703841.241  2381  2381 W UdfpsDisplayMode: disable | onDisabled is null",
+                    ),
+                    binderErrorBreakdown = listOf(
+                        "1796703835.776  3057  4268 I libbinder.IPCThreadState: oneway function results for code 1 on binder at 0xb400007d1805c020 will be dropped but finished with status UNKNOWN_TRANSACTION and reply parcel size 80",
+                        "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                    ),
+                    resolvedPids = mapOf(
+                        "3057" to "com.google.android.gms.persistent",
+                        "29485" to "com.android.settings",
+                        "2381" to "com.android.systemui",
+                        "1480" to "android.hardware.biometrics.fingerprint-service.xiaomi",
+                    ),
+                    preEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":2}]}""",
+                    postEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":3}]}""",
+                ),
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(workingTucana)
+        assertFalse(report.firstBreakpoint.breakpointDetected)
+        assertTrue(report.causalPipelineStages.all { it.status == "PASS" })
+        assertEquals("FOD_CHAIN_OPERATIONAL", report.executiveSummary.overallStatus)
+        assertEquals("PARTIAL_ENROLLED", report.executiveSummary.enrollmentOutcome)
+        assertTrue(report.vendorVsGsiContractGaps.isEmpty())
+        assertTrue(report.hypothesesRanked.none { it.id == "HYP_UDFPS_CALLBACK_NULL" || it.id == "HYP_SELINUX_GSI_POLICY" })
+        assertTrue(report.gsiMinimalPatchRecommendations.none { it.id == "PATCH_GSI_SEPOLICY_SYSTEM_EXT" })
+        assertEquals("540|1810|95", report.verifiedFacts.first { it.id == "FACT_UDFPS_CONFIG" }.observedValue)
+    }
+
     private fun baseAnalysis(
         missingLibs: List<MissingElfDependency>,
         touchEvents: List<TouchEventSample>,

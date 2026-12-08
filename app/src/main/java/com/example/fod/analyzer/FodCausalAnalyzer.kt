@@ -186,13 +186,16 @@ class FodCausalAnalyzer {
             analysis.udfpsAndSensor.systemUiUdfpsConfigs.isNotEmpty() ||
             analysis.udfpsAndSensor.sensorTypeInferred.startsWith("UDFPS_")
 
+        val bestUdfpsLoc = analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull { it.xPx != null && it.yPx != null }
         verifiedFacts.add(
             VerifiedFact(
                 id = "FACT_UDFPS_CONFIG",
                 category = "udfps",
                 statement = if (hasUdfpsCoords) "Configuration UDFPS présente (${analysis.udfpsAndSensor.sensorTypeInferred})" else "Aucune géométrie ou configuration UDFPS trouvée dans dumpsys/overlays",
                 exactPathOrKey = "dumpsys fingerprint / props / overlays",
-                observedValue = analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull()?.rawLine ?: analysis.udfpsAndSensor.sensorTypeInferred,
+                observedValue = bestUdfpsLoc?.rawLine
+                    ?: analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull()?.rawLine
+                    ?: analysis.udfpsAndSensor.sensorTypeInferred,
                 evidenceRef = "udfps_and_sensor",
             )
         )
@@ -251,7 +254,6 @@ class FodCausalAnalyzer {
             trace.captureDurationMs == 0L &&
             trace.touchEventsCaptured.isEmpty() &&
             trace.logcatMatchedLines.isEmpty()
-        val timeline = buildChronologicalTimeline(trace)
         val hasTouch = trace.touchEventsCaptured.isNotEmpty() ||
             trace.logcatMatchedLines.any { it.contains("fingerdown", true) || it.contains("onPointerDown", true) || it.contains("sendUdfpsPointerDown", true) }
 
@@ -261,12 +263,22 @@ class FodCausalAnalyzer {
                 !it.path.endsWith("/fod_test") &&
                 !StaticSystemCollector.isSysfsErrorOutput(it.value)
         }
-        val hbmFatalUiFailure = trace.logcatMatchedLines.any { l ->
+        val hasRealEnrollProgress = DynamicEnrollmentTracer.hasRealEnrollProgress(
+            logcatLines = trace.logcatMatchedLines,
+            enrollCallbacks = trace.enrollCallbacks,
+            preDumpsys = trace.preEnrollFingerprintDumpsys,
+            postDumpsys = trace.postEnrollFingerprintDumpsys,
+        )
+        val halSelfManagedHbmAndProgress = hbmChanged && hasRealEnrollProgress
+        val timeline = buildChronologicalTimeline(trace, halSelfManagedHbmAndProgress)
+
+        val rawUiDisplayFailure = trace.logcatMatchedLines.any { l ->
             val ll = l.lowercase()
             (ll.contains("udfpsdisplaymode") && ll.contains("ondisabled is null")) ||
                 (ll.contains("bufferqueueproducer") && ll.contains("disconnect: not connected")) ||
                 ll.contains("error -19 (no_init)")
         }
+        val hbmFatalUiFailure = !hbmChanged && rawUiDisplayFailure
 
         val hbmLogTriggered = trace.logcatMatchedLines.any { l ->
             val ll = l.lowercase()
@@ -278,11 +290,25 @@ class FodCausalAnalyzer {
                     ll.contains("fod_ui") || ll.contains("enablehbm"))
         } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod_ui", true) }
 
-        val hasCallbackNullError = trace.errorCallbacks.any {
-            it.contains("callback null", true) || it.contains("ondisabled is null", true)
-        } || trace.binderErrorBreakdown.any {
-            it.contains("callback null", true) || it.contains("deadobject", true)
+        val filteredBinderErrors = trace.binderErrorBreakdown.filter {
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(it, trace.resolvedPids)
         }
+        val rawHasUiCallbackNull = trace.errorCallbacks.any {
+            it.contains("callback null", true) || it.contains("ondisabled is null", true)
+        } || filteredBinderErrors.any {
+            it.contains("callback null", true) || it.contains("ondisabled is null", true)
+        }
+        val hasFatalHalTeeBinderError = trace.errorCallbacks.any {
+            val ll = it.lowercase()
+            ll.contains("onerror") || ll.contains("deadobject") || ll.contains("tee") || ll.contains("qsee") ||
+                (ll.contains("failed") && !ll.contains("surface failed to disconnect"))
+        } || filteredBinderErrors.any {
+            val ll = it.lowercase()
+            ll.contains("deadobject") ||
+                (ll.contains("binder") && (ll.contains("error") || ll.contains("failed") || ll.contains("denied")) &&
+                    !ll.contains("callback null") && !ll.contains("oneway function results"))
+        }
+        val hasCallbackNullError = rawHasUiCallbackNull && (!halSelfManagedHbmAndProgress || hasFatalHalTeeBinderError)
 
         if (hasCallbackNullError) {
             anomalies.add(
@@ -299,24 +325,25 @@ class FodCausalAnalyzer {
         }
 
         val hasChallenge = trace.challengeEvents.isNotEmpty() ||
-            trace.logcatMatchedLines.any { it.contains("generateChallenge", true) || it.contains("preEnroll", true) }
+            trace.logcatMatchedLines.any {
+                it.contains("generateChallenge", true) ||
+                    it.contains("preEnroll", true) ||
+                    it.contains("FingerprintEnrollClient", true) ||
+                    it.contains("fingerprint_enroll", true) ||
+                    it.contains("[CaEntry]", true) ||
+                    it.contains("invokeCommand", true)
+            } || hasRealEnrollProgress
 
-        val hasRealEnrollProgress = DynamicEnrollmentTracer.hasRealEnrollProgress(
-            logcatLines = trace.logcatMatchedLines,
-            enrollCallbacks = trace.enrollCallbacks,
-            preDumpsys = trace.preEnrollFingerprintDumpsys,
-            postDumpsys = trace.postEnrollFingerprintDumpsys,
-        )
         val hasVendorAcquireHintOnly = !hasRealEnrollProgress && trace.enrollCallbacks.any {
             it.contains("onAcquired", true)
         }
         val hasEnrollSuccess = trace.logcatMatchedLines.any {
             it.contains("remaining=0", true) || (it.contains("EnrollResult", true) && it.contains("remaining: 0", true))
         }
-        val hasBlockingError = hasCallbackNullError || trace.errorCallbacks.any {
+        val hasBlockingError = hasFatalHalTeeBinderError || hasCallbackNullError || (!halSelfManagedHbmAndProgress && trace.errorCallbacks.any {
             val ll = it.lowercase()
-            ll.contains("onerror") || ll.contains("error -19") || ll.contains("not connected") || ll.contains("tee")
-        }
+            ll.contains("error -19") || ll.contains("not connected")
+        })
 
         // 4. Evaluate 7 Causal Stages strictly
         val stage1Ok = hasBiometricHal && hasBioProcess && missingElfDeps.isEmpty()
@@ -432,8 +459,8 @@ class FodCausalAnalyzer {
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     liveCaptureUnavailable -> "Trace logcat/Binder live indisponible (durée=0ms)."
-                    hasBlockingError -> "Rupture Binder/Callback durant l'enrôlement : ${trace.binderErrorBreakdown.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
-                    hasChallenge -> "Challenge TEE / appel enroll observé (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
+                    hasBlockingError -> "Rupture Binder/Callback durant l'enrôlement : ${filteredBinderErrors.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
+                    hasChallenge -> "Initialisation TEE / HAL enroll observée (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
                     else -> "Aucun challenge TEE ni callback HAL enroll observé dans la trace."
                 },
                 evidenceRefs = listOf("dynamic_enrollment_trace.challenge_events", "dynamic_enrollment_trace.error_callbacks", "dynamic_enrollment_trace.binder_error_breakdown"),
@@ -687,7 +714,10 @@ class FodCausalAnalyzer {
         }
 
         val pidRegex = Regex("""^\d+\.\d+\s+(\d+)\s+\d+\s+[VDIWEFA]\s+""")
-        val keyLogLines = (trace.binderErrorBreakdown + trace.enrollCallbacks + trace.errorCallbacks + trace.challengeEvents)
+        val filteredBinder = trace.binderErrorBreakdown.filter {
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(it, trace.resolvedPids)
+        }
+        val keyLogLines = (filteredBinder + trace.enrollCallbacks + trace.errorCallbacks + trace.challengeEvents)
             .distinct()
             .filter { l ->
                 val ll = l.lowercase()
@@ -821,16 +851,18 @@ class FodCausalAnalyzer {
         val bqDisconnect = trace.logcatMatchedLines.any {
             it.contains("BufferQueueProducer", true) && (it.contains("not connected", true) || it.contains("error -19", true))
         }
+        val bqDisconnectBlocking = bqDisconnect && !(hbmChanged && hasRealEnrollProgress)
         val missingCoords = analysis.udfpsAndSensor.udfpsSensorLocations.none { it.xPx != null && it.yPx != null }
-        if (hasCallbackNullError || bqDisconnect || missingCoords) {
+        if (hasCallbackNullError || bqDisconnectBlocking || missingCoords) {
             val observedParts = buildList {
                 if (hasCallbackNullError) add("FingerprintCallback: sendUdfpsPointerDown/Up callback null | UdfpsDisplayMode: onDisabled is null")
-                if (bqDisconnect) add("BufferQueueProducer[UdfpsControllerOverlay]: disconnect: not connected / Error -19 (NO_INIT)")
+                if (bqDisconnectBlocking) add("BufferQueueProducer[UdfpsControllerOverlay]: disconnect: not connected / Error -19 (NO_INIT)")
                 if (missingCoords) add("Coordonnées UDFPS (X,Y,R) non résolues dans dumpsys/overlays")
                 val fwKeys = analysis.udfpsAndSensor.frameworkResUdfpsConfigs.keys.joinToString(",")
                 if (fwKeys.isNotBlank()) add("framework_res détecté=[$fwKeys]")
             }
-            val coords = analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull()?.let {
+            val coords = (analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull { it.xPx != null && it.yPx != null }
+                ?: analysis.udfpsAndSensor.udfpsSensorLocations.firstOrNull())?.let {
                 "${it.xPx ?: "?"},${it.yPx ?: "?"},${it.radiusPx ?: "?"}"
             } ?: "non résolues"
             gaps.add(
@@ -1156,8 +1188,8 @@ class FodCausalAnalyzer {
             )
         }
 
-        if (cilRules.isNotEmpty()) {
-            val criticalCil = cilRules.filter { it.isFodTeeDisplayCritical }.ifEmpty { cilRules }.take(8)
+        val criticalCil = cilRules.filter { it.isFodTeeDisplayCritical }.take(8)
+        if (criticalCil.isNotEmpty()) {
             hypotheses.add(
                 RankedHypothesis(
                     id = "HYP_SELINUX_GSI_POLICY",
@@ -1248,7 +1280,10 @@ class FodCausalAnalyzer {
         else -> "Transition nominale"
     }
 
-    private fun buildChronologicalTimeline(trace: DynamicEnrollmentTrace): List<TimelineEvent> {
+    private fun buildChronologicalTimeline(
+        trace: DynamicEnrollmentTrace,
+        halSelfManagedHbmAndProgress: Boolean = false,
+    ): List<TimelineEvent> {
         val events = mutableListOf<TimelineEvent>()
         var seq = 1
 
@@ -1284,8 +1319,19 @@ class FodCausalAnalyzer {
         }
         trace.logcatMatchedLines.take(220).forEach { line ->
             val lower = line.lowercase()
+            val isBenignUiArtifact = halSelfManagedHbmAndProgress && (
+                lower.contains("fingerprintcallback") ||
+                    lower.contains("udfpsdisplaymode") ||
+                    lower.contains("bufferqueueproducer") ||
+                    lower.contains("surface failed to disconnect")
+                )
+            val isIrrelevantBinder = !DynamicEnrollmentTracer.isFodRelevantBinderLine(line, trace.resolvedPids)
             val sev = when {
-                lower.contains("error") || lower.contains("denied") || lower.contains("failed") || lower.contains("callback null") || lower.contains("ondisabled is null") -> "ERROR"
+                isIrrelevantBinder -> "INFO"
+                isBenignUiArtifact -> "WARN"
+                lower.contains("onerror") || lower.contains("denied") || lower.contains("failed") ||
+                    lower.contains("callback null") || lower.contains("ondisabled is null") ||
+                    lower.contains("error -19") -> "ERROR"
                 lower.contains("warn") -> "WARN"
                 else -> "INFO"
             }
