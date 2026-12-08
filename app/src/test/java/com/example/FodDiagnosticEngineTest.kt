@@ -539,6 +539,8 @@ class FodDiagnosticEngineTest {
                         "1796703840.336  1627  2291 D BiometricScheduler: [Started] {[33] com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintEnrollClient, proto=2, owner=com.android.settings}",
                         "1796703840.338  1480  1480 D FingerprintHal: fingerprint_enroll",
                         "1796703840.344  1480  1480 D [GF_HAL][HalContext]: [invokeCommand] err = 0, errno = GF_SUCCESS",
+                        "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
+                        "1796704818.829  1480  1663 D [GF_HAL][HalContext]: [invokeCommand] err = 1047, errno = GF_ERROR_DUPLICATE_AREA",
                         "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
                         "1796703841.237  2381  2381 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
                         "1796703841.237  2381  2381 E Surface : Surface failed to disconnect. Cleaning up internals anyway. Error -19 (NO_INIT).",
@@ -546,6 +548,7 @@ class FodDiagnosticEngineTest {
                         "1796703841.337  1480  1663 D android.hardware.biometrics.fingerprint-service.xiaomi: onEnrollResult(fid=-414513504, gid=0, rem=14)",
                     ),
                     errorCallbacks = listOf(
+                        "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
                         "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
                         "1796703841.237  2381  2381 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
                         "1796703841.237  2381  2381 E Surface : Surface failed to disconnect. Cleaning up internals anyway. Error -19 (NO_INIT).",
@@ -576,6 +579,43 @@ class FodDiagnosticEngineTest {
         assertTrue(report.hypothesesRanked.none { it.id == "HYP_UDFPS_CALLBACK_NULL" || it.id == "HYP_SELINUX_GSI_POLICY" })
         assertTrue(report.gsiMinimalPatchRecommendations.none { it.id == "PATCH_GSI_SEPOLICY_SYSTEM_EXT" })
         assertEquals("540|1810|95", report.verifiedFacts.first { it.id == "FACT_UDFPS_CONFIG" }.observedValue)
+    }
+
+    @Test
+    fun `causal analyzer fails stage 6 cleanly when QSEE TEE execute command fails without progress or retry hint`() {
+        val teeBroken = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = listOf(
+                TouchEventSample("10.100", "/dev/input/event4", "EV_KEY", "BTN_TOUCH", "DOWN", "BTN_TOUCH=DOWN")
+            ),
+            hbmChanged = true,
+            enrollCallbacks = listOf(
+                "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
+            ),
+        ).let { base ->
+            base.copy(
+                dynamicEnrollmentTrace = base.dynamicEnrollmentTrace.copy(
+                    logcatMatchedLines = listOf(
+                        "1796704818.100  1627  2291 D BiometricScheduler: [Started] {[33] com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintEnrollClient}",
+                        "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
+                    ),
+                    errorCallbacks = listOf(
+                        "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
+                    ),
+                    challengeEvents = listOf("generateChallenge"),
+                    preEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":2}]}""",
+                    postEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":2}]}""",
+                ),
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(teeBroken)
+        val stage6 = report.causalPipelineStages.first { it.stageId == "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL" }
+        assertTrue(report.firstBreakpoint.breakpointDetected)
+        assertEquals("STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL", report.firstBreakpoint.stageId)
+        assertEquals("FAIL", stage6.status)
+        assertTrue(stage6.observation.contains("QSEE TEE execute command failed"))
+        assertEquals("FAILED_WITH_CALLBACK_ERROR", report.executiveSummary.enrollmentOutcome)
     }
 
     private fun baseAnalysis(

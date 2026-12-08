@@ -298,17 +298,32 @@ class FodCausalAnalyzer {
         } || filteredBinderErrors.any {
             it.contains("callback null", true) || it.contains("ondisabled is null", true)
         }
-        val hasFatalHalTeeBinderError = trace.errorCallbacks.any {
-            val ll = it.lowercase()
-            ll.contains("onerror") || ll.contains("deadobject") || ll.contains("tee") || ll.contains("qsee") ||
-                (ll.contains("failed") && !ll.contains("surface failed to disconnect"))
-        } || filteredBinderErrors.any {
-            val ll = it.lowercase()
+        val hasRecoverableEnrollQualityHint = trace.logcatMatchedLines.any {
+            it.contains("GF_ERROR_DUPLICATE_AREA", true) ||
+                it.contains("GF_ERROR_LOW_QUALITY", true) ||
+                it.contains("GF_ERROR_PARTIAL", true) ||
+                it.contains("GF_ERROR_TOO_SMALL", true)
+        }
+        val fatalHalTeeErrorLine = trace.errorCallbacks.firstOrNull { line ->
+            val ll = line.lowercase()
+            val isUiDisconnect = ll.contains("surface failed to disconnect") ||
+                ll.contains("bufferqueueproducer") ||
+                ll.contains("callback null") ||
+                ll.contains("ondisabled is null")
+            val isRecoverableTeeEnrollRetry = ll.contains("[gf_hal][caentry]") &&
+                (hasRealEnrollProgress || hasRecoverableEnrollQualityHint)
+            !isUiDisconnect && !isRecoverableTeeEnrollRetry && (
+                ll.contains("onerror") || ll.contains("deadobject") || ll.contains("tee") ||
+                    ll.contains("qsee") || ll.contains("failed")
+                )
+        } ?: filteredBinderErrors.firstOrNull { line ->
+            val ll = line.lowercase()
             ll.contains("deadobject") ||
                 (ll.contains("binder") && (ll.contains("error") || ll.contains("failed") || ll.contains("denied")) &&
                     !ll.contains("callback null") && !ll.contains("oneway function results"))
         }
-        val hasCallbackNullError = rawHasUiCallbackNull && (!halSelfManagedHbmAndProgress || hasFatalHalTeeBinderError)
+        val hasFatalHalTeeBinderError = fatalHalTeeErrorLine != null
+        val hasCallbackNullError = rawHasUiCallbackNull && !halSelfManagedHbmAndProgress
 
         if (hasCallbackNullError) {
             anomalies.add(
@@ -459,7 +474,7 @@ class FodCausalAnalyzer {
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     liveCaptureUnavailable -> "Trace logcat/Binder live indisponible (durée=0ms)."
-                    hasBlockingError -> "Rupture Binder/Callback durant l'enrôlement : ${filteredBinderErrors.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
+                    hasBlockingError -> "Rupture Binder/Callback/TEE durant l'enrôlement : ${fatalHalTeeErrorLine ?: filteredBinderErrors.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
                     hasChallenge -> "Initialisation TEE / HAL enroll observée (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
                     else -> "Aucun challenge TEE ni callback HAL enroll observé dans la trace."
                 },
