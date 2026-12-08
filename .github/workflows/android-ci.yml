@@ -23,12 +23,12 @@ jobs:
 
       - name: Accept Android SDK licenses & ensure SDK 36.1
         run: |
-          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | tail -n 1)"
-          echo "Using sdkmanager: $SDKMANAGER"
-          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDKMANAGER" "platform-tools" "build-tools;36.0.0" "platforms;android-36.1" || \
-            "$SDKMANAGER" "platform-tools" "build-tools;36.0.0" "platforms;android-36"
+          echo "Using sdkmanager: $SDKMANAGER (SDK_ROOT=$SDK_ROOT)"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;36.0.0" "platforms;android-36.1"
+          ls -la "$SDK_ROOT/platforms"
 
       - name: Prepare debug.keystore
         run: |
@@ -48,10 +48,17 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run unit & Robolectric tests
-        run: ./gradlew testDebugUnitTest --no-daemon --console=plain --stacktrace
+        run: ./gradlew testDebugUnitTest --no-daemon --no-configuration-cache --console=plain
+
+      - name: Print failed test details
+        if: failure()
+        run: |
+          if [ -d app/build/test-results/testDebugUnitTest ]; then
+            grep -rnE "<failure|<error" app/build/test-results/testDebugUnitTest/ || echo "No XML test failures found."
+          fi
 
       - name: Build Debug APK
-        run: ./gradlew assembleDebug --no-daemon --console=plain --stacktrace
+        run: ./gradlew assembleDebug --no-daemon --no-configuration-cache --console=plain
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
