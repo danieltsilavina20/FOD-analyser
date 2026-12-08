@@ -12,6 +12,7 @@ class DynamicEnrollmentTracer(
     private val runner: CommandRunner,
 ) {
     private var captureHandle: LiveCaptureHandle? = null
+    private var captureDirRef: File? = null
     private var captureStartMs: Long = 0L
     private var captureStartIso: String = ""
     private var preEnrollDumpsys: String = ""
@@ -25,6 +26,7 @@ class DynamicEnrollmentTracer(
     ): Boolean {
         captureStartMs = System.currentTimeMillis()
         captureStartIso = SuCommandRunner.isoNow()
+        captureDirRef = captureDir
 
         preEnrollDumpsys = runner.execRoot("dumpsys fingerprint 2>/dev/null", 5_000L).stdout.take(16_000)
         inputDevicesRaw = runner.execRoot("cat /proc/bus/input/devices 2>/dev/null || getevent -p 2>/dev/null", 5_000L)
@@ -32,9 +34,7 @@ class DynamicEnrollmentTracer(
 
         runCatching {
             captureDir.mkdirs()
-            val monitoredNodes = snapshot.discoveredHbmNodePaths
-                .filter { !it.endsWith("/fod_test") }
-                .take(16)
+            val monitoredNodes = prioritizeSysfsTargets(snapshot.discoveredHbmNodePaths).take(16)
             File(captureDir, "live_sysfs_targets.txt").writeText(monitoredNodes.joinToString("\n"))
         }
 
@@ -54,6 +54,13 @@ class DynamicEnrollmentTracer(
         val rawOutput = captureHandle?.stopAndCollect()
         captureHandle = null
         val endIso = SuCommandRunner.isoNow()
+        val liveCaptureError = if (rawOutput == null && enrollmentAttempted) {
+            runCatching {
+                captureDirRef?.let { dir ->
+                    File(dir, "live_capture_error.txt").takeIf { it.exists() }?.readText()?.trim()
+                }
+            }.getOrNull()
+        } else null
 
         val postDumpsys = runner.execRoot("dumpsys fingerprint 2>/dev/null", 5_000L).stdout.take(16_000)
 
@@ -100,13 +107,14 @@ class DynamicEnrollmentTracer(
                 )
         }.take(80)
 
-        val eventLogs = logcatLines.filter { l ->
-            val ll = l.lowercase()
-            ll.contains("am_focused_activity") || ll.contains("biometric") ||
-                ll.contains("fingerprint") || ll.contains("udfps")
-        }.filter { l ->
-            l.contains(" I ", false) && (l.contains("am_") || l.contains("wm_") || l.contains("sysui_") || l.contains("biometric"))
-        }.take(60)
+        val eventLogs = (listOfNotNull(liveCaptureError?.let { "live_capture_start_error: $it" }) +
+            logcatLines.filter { l ->
+                val ll = l.lowercase()
+                ll.contains("am_focused_activity") || ll.contains("biometric") ||
+                    ll.contains("fingerprint") || ll.contains("udfps")
+            }.filter { l ->
+                l.contains(" I ", false) && (l.contains("am_") || l.contains("wm_") || l.contains("sysui_") || l.contains("biometric"))
+            }).take(60)
 
         val progressSteps = extractEnrollmentProgressSteps(
             logcatLines = logcatLines,
@@ -177,6 +185,33 @@ class DynamicEnrollmentTracer(
                 .take(900)
         }
 
+        fun prioritizeSysfsTargets(paths: List<String>): List<String> {
+            return paths.asSequence()
+                .map { it.trim() }
+                .filter { p ->
+                    p.startsWith("/sys/") &&
+                        !p.contains("/of_node/", ignoreCase = true) &&
+                        !p.endsWith("/fod_test", ignoreCase = true) &&
+                        !p.contains("%d") &&
+                        !p.contains("trace_marker", ignoreCase = true)
+                }
+                .distinct()
+                .sortedBy { p ->
+                    val pl = p.lowercase()
+                    val isRegulator = pl.startsWith("/sys/class/regulator/")
+                    val nodePriority = when {
+                        pl.endsWith("/fod_ui") || pl.endsWith("/hbm") || pl.endsWith("/hbm_mode") || pl.endsWith("/lhbm") -> 0
+                        pl.endsWith("/disp_param") || pl.endsWith("/fp_state") || pl.contains("dimlayer") -> 1
+                        pl.endsWith("/brightness") -> 2
+                        pl.contains("fod") || pl.contains("hbm") || pl.contains("udfps") -> 3
+                        else -> 4
+                    }
+                    val locationPenalty = if (isRegulator) 10 else 0
+                    nodePriority + locationPenalty
+                }
+                .toList()
+        }
+
         fun parseSysfsTimeline(
             raw: String,
             baselines: Map<String, String>,
@@ -185,20 +220,24 @@ class DynamicEnrollmentTracer(
             if (raw.isBlank()) return emptyList()
             val out = mutableListOf<SysfsTimelineSample>()
             val seenInitial = hashSetOf<String>()
+            val lastLoggedValue = hashMapOf<String, String>()
             for (line in raw.lines()) {
                 val pipeIdx = line.indexOf('|')
                 val eqIdx = line.indexOf('=')
                 if (pipeIdx <= 0 || eqIdx <= pipeIdx + 1) continue
                 val tsMs = line.substring(0, pipeIdx).trim().toLongOrNull() ?: 0L
                 val path = line.substring(pipeIdx + 1, eqIdx).trim()
+                if (path.contains("/of_node/", ignoreCase = true) || path.endsWith("/fod_test")) continue
                 val value = line.substring(eqIdx + 1).trim()
                 if (StaticSystemCollector.isSysfsErrorOutput(value)) continue
                 val base = baselines[path] ?: continue
                 if (StaticSystemCollector.isSysfsErrorOutput(base)) continue
 
                 val changed = base != value
+                val valueChangedSinceLast = lastLoggedValue[path] != value
                 val offsetMs = if (tsMs > captureStartMs) tsMs - captureStartMs else 0L
-                if (changed || seenInitial.add(path)) {
+                if (seenInitial.add(path) || (changed && valueChangedSinceLast)) {
+                    lastLoggedValue[path] = value
                     out.add(
                         SysfsTimelineSample(
                             offsetMs = offsetMs,
@@ -229,16 +268,17 @@ class DynamicEnrollmentTracer(
                     val ll = l.lowercase()
                     when {
                         ll.contains("fodanalyzer") -> -20
-                        ll.contains("udfpscontrolleroverlay") -> 15
+                        ll.contains("udfpscontrolleroverlay") -> 18
+                        ll.contains("fingerprintenroll") -> 10
+                        ll.contains("hwc layers") || ll.contains("composition=") -> 6
                         ll.contains("udfps") || ll.contains("fod") || ll.contains("hbm") || ll.contains("lhbm") -> 5
-                        ll.contains("fingerprintenroll") -> 4
-                        ll.contains("dim") -> 2
+                        ll.contains("dim layer") -> 3
                         else -> 0
                     }.toInt()
                 }
                 if (score >= bestScore) {
                     bestScore = score
-                    bestSf = sfStr.take(10_000)
+                    bestSf = sfStr.take(12_000)
                     bestDisp = currentDisp.toString().trim().take(8_000)
                 }
             }
@@ -333,8 +373,17 @@ class DynamicEnrollmentTracer(
 
         fun extractPrintsStats(dumpsys: String): String? {
             if (dumpsys.isBlank()) return null
-            val match = Regex("""prints:\s*\[([^\]]+)\]""").find(dumpsys) ?: return null
-            return match.groupValues[1].trim()
+            val legacy = Regex("""prints:\s*\[([^\]]+)\]""").find(dumpsys)
+            if (legacy != null) return legacy.groupValues[1].trim()
+            val json = Regex(""""prints"\s*:\s*\[([^\]]+)\]""").find(dumpsys) ?: return null
+            return json.groupValues[1].trim()
+        }
+
+        private fun extractTotalPrintCount(dumpsys: String): Int? {
+            if (dumpsys.isBlank()) return null
+            val matches = Regex("""(?:count=|"count"\s*:\s*)(\d+)""").findAll(dumpsys).toList()
+            if (matches.isEmpty()) return null
+            return matches.sumOf { it.groupValues[1].toIntOrNull() ?: 0 }
         }
 
         fun hasRealEnrollProgress(
@@ -351,8 +400,8 @@ class DynamicEnrollmentTracer(
             ) {
                 return true
             }
-            val preCount = Regex("""count=(\d+)""").find(preDumpsys)?.groupValues?.get(1)?.toIntOrNull()
-            val postCount = Regex("""count=(\d+)""").find(postDumpsys)?.groupValues?.get(1)?.toIntOrNull()
+            val preCount = extractTotalPrintCount(preDumpsys)
+            val postCount = extractTotalPrintCount(postDumpsys)
             if (preCount != null && postCount != null && postCount > preCount) return true
 
             val preEnrollCount = Regex("""enroll=(\d+)""").find(preDumpsys)?.groupValues?.get(1)?.toIntOrNull()

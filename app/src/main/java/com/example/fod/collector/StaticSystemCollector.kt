@@ -326,20 +326,26 @@ class StaticSystemCollector(
         val resourceSpecs = listOf(
             "config_udfps_sensor_location" to "array",
             "config_udfps_sensor_props" to "array",
+            "config_fingerprintSensorLocation" to "array",
             "config_udfpsVendorCode" to "integer",
             "config_udfps_illumination_transition_ms" to "integer",
             "config_udfps_hbm_type" to "integer",
+            "config_udfpsHbmType" to "integer",
             "config_biometricFrrNotificationEnabled" to "bool",
             "config_udfps_touch_detection" to "bool",
             "config_supportsUdfps" to "bool",
             "config_is_powerbutton_fps" to "bool",
             "config_display_fod" to "bool",
+            "config_udfps_framework_dimming" to "bool",
+            "config_udfps_dimming_brightness_alpha_array" to "array",
             "config_fod_sensor_location" to "array",
             "config_dozeAlwaysOnDisplayAvailable" to "bool",
             "config_dozeSupportsAodWallpaper" to "bool",
             "udfps_sensor_location" to "array",
             "udfps_padding" to "dimen",
+            "physical_fingerprint_sensor_center_screen_location_y" to "dimen",
             "config_udfpsIconColor" to "color",
+            "config_udfpsColor" to "color",
             "config_biometric_udfps_enrollment_progress" to "bool",
         )
         for ((name, defType) in resourceSpecs) {
@@ -511,16 +517,17 @@ class StaticSystemCollector(
     }
 
     private suspend fun collectPackagesOverlaysAndInit(log: MutableList<CollectorExecutionEntry>): PackagesOverlaysAndInitRc {
-        val pkgRes = runTracked(log, "pm_packages_biometric", "pm list packages -f | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee'") {
-            runner.execRoot("pm list packages -f 2>/dev/null | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee' || true", 8_000L)
+        val pkgRes = runTracked(log, "pm_packages_biometric", "pm list packages -f | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee|udfps|xiaomi|overlay'") {
+            runner.execRoot("pm list packages -f 2>/dev/null | grep -iE 'systemui|biometric|fingerprint|fod|settings|goodix|trust|tee|udfps|xiaomi|rro_' || true", 8_000L)
         }
-        val packages = mutableListOf<PackageEntry>()
-        for (line in pkgRes.stdout.lines().map { it.trim() }.filter { it.startsWith("package:") }.take(30)) {
+        val rawPackages = mutableListOf<PackageEntry>()
+        for (line in pkgRes.stdout.lines().map { it.trim() }.filter { it.startsWith("package:") }) {
             val body = line.removePrefix("package:")
             val eqIdx = body.lastIndexOf('=')
             val apkPath = if (eqIdx > 0) body.substring(0, eqIdx) else null
             val pkgName = if (eqIdx > 0) body.substring(eqIdx + 1) else body
-            packages.add(
+            if (pkgName.contains("fodanalyzer", ignoreCase = true)) continue
+            rawPackages.add(
                 PackageEntry(
                     packageName = pkgName,
                     apkPath = apkPath,
@@ -531,6 +538,21 @@ class StaticSystemCollector(
                 )
             )
         }
+        val packages = rawPackages
+            .distinctBy { it.packageName }
+            .sortedBy { pkg ->
+                val n = pkg.packageName.lowercase()
+                val p = (pkg.apkPath ?: "").lowercase()
+                when {
+                    n == "com.android.systemui" || n == "com.android.settings" -> 0
+                    p.contains("/vendor/overlay/") || n.contains("rro_vendor") -> 1
+                    n.contains("fod") || n.contains("udfps") || n.contains("xiaomi") || n.contains("goodix") || p.contains("tucana") -> 2
+                    p.contains("rro_product") || n.contains("gsi.overlay") || n.contains("treble") -> 3
+                    n.contains("fingerprint") || n.contains("biometric") || n.contains("lineagesettings") -> 4
+                    else -> 5
+                }
+            }
+            .take(80)
 
         val overlayRes = runTracked(log, "cmd_overlay_list", "cmd overlay list") {
             runner.execRoot("cmd overlay list 2>/dev/null || true", 6_000L)
@@ -539,9 +561,15 @@ class StaticSystemCollector(
             .map { it.trim() }
             .filter { l ->
                 val ll = l.lowercase()
-                ll.contains("fod") || ll.contains("udfps") || ll.contains("fingerprint") || ll.contains("biometric") || ll.contains("systemui") || ll.contains("treble") || ll.contains("overlay")
+                ll == "com.android.systemui" ||
+                    ll == "com.android.settings" ||
+                    ll == "android" ||
+                    ll.contains("fod") || ll.contains("udfps") || ll.contains("fingerprint") ||
+                    ll.contains("biometric") || ll.contains("systemui") || ll.contains("treble") ||
+                    ll.contains("rro_vendor") || ll.contains("rro_product") || ll.contains("gsi.overlay") ||
+                    ll.contains("xiaomi") || ll.contains("settings")
             }
-            .take(120)
+            .take(180)
 
         val xmlFind = runTracked(log, "find_fod_xml", "grep -rilE 'udfps|fod|fingerprint|biometrics' in targeted /etc/ subdirs") {
             runner.execRoot(
@@ -645,20 +673,28 @@ class StaticSystemCollector(
             refreshRate = display?.refreshRate ?: 60f
         }
 
-        val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find -L /sys matching hbm/fod/lhbm/dimlayer/notify_fppress") {
+        val findHbm = runTracked(log, "find_hbm_fod_sysfs", "find -L /sys matching hbm/fod/lhbm/dimlayer/fp_state (excluding of_node)") {
             runner.execRoot(
-                "find -L /sys/class /sys/devices /sys/kernel -maxdepth 5 \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' -o -iname 'disp_param' \\) 2>/dev/null | head -n 45 || true",
+                "find -L /sys/class /sys/devices /sys/kernel -maxdepth 5 -not -path '*/of_node/*' -not -name 'fod_test' \\( -iname '*hbm*' -o -iname '*fod*' -o -iname '*dimlayer*' -o -iname '*fppress*' -o -iname '*udfps*' -o -iname '*lhbm*' -o -iname 'disp_param' -o -iname 'fp_state' \\) 2>/dev/null | head -n 55 || true",
                 8_000L,
             )
         }
-        val hbmPaths = (findHbm.stdout.lines().map { it.trim() }.filter { it.isNotBlank() } + extraSysfsFromPropsAndElf)
+        val rawCandidatePaths = (findHbm.stdout.lines().map { it.trim() } + extraSysfsFromPropsAndElf)
+            .filter { p ->
+                p.startsWith("/sys/") &&
+                    !p.contains("/of_node/", ignoreCase = true) &&
+                    !p.endsWith("/fod_test", ignoreCase = true) &&
+                    !p.contains("%d") &&
+                    !p.contains("trace_marker", ignoreCase = true)
+            }
             .distinct()
+        val hbmPaths = DynamicEnrollmentTracer.prioritizeSysfsTargets(rawCandidatePaths)
+            .ifEmpty { rawCandidatePaths }
             .take(36)
         val hbmNodes = batchReadSysfs(hbmPaths)
         val hbmBaselines = linkedMapOf<String, String>()
         for (snap in hbmNodes) {
-            // Do not monitor write-only or test nodes that return I/O error or have *_test names if unreadable
-            if (snap.readable && snap.value != null && !snap.path.endsWith("/fod_test")) {
+            if (snap.readable && snap.value != null && !snap.path.endsWith("/fod_test") && !snap.path.contains("/of_node/")) {
                 hbmBaselines[snap.path] = snap.value
             }
         }
@@ -685,7 +721,7 @@ class StaticSystemCollector(
             }
         }
 
-        val probedPropTargets = batchReadSysfs(extraSysfsFromPropsAndElf.take(12))
+        val probedPropTargets = batchReadSysfs(extraSysfsFromPropsAndElf.filter { !it.contains("%d") && !it.contains("/of_node/") }.take(12))
 
         val aodCmd = "settings list secure 2>/dev/null | grep -iE 'doze|aod|udfps|fingerprint|screen_brightness' | grep -viE 'pi_pixel_device_cache' || true"
         val aodRes = runTracked(log, "settings_aod_doze", aodCmd) { runner.execRoot(aodCmd, 5_000L) }
@@ -703,13 +739,15 @@ class StaticSystemCollector(
             runner.execRoot("dumpsys display 2>/dev/null | head -n 220", 6_000L)
         }
         val dumpsysSf = runTracked(log, "dumpsys_surfaceflinger", "dumpsys SurfaceFlinger") {
-            runner.execRoot("dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hbm|fod|udfps|layer|brightness|hdr|display|refresh' | head -n 100 || true", 6_000L)
+            runner.execRoot("dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'hbm|fod|udfps|layer|brightness|hdr|display|refresh|composition' | head -n 110 || true", 6_000L)
         }
         val dumpsysPower = runTracked(log, "dumpsys_power", "dumpsys power") {
             runner.execRoot("dumpsys power 2>/dev/null | grep -iE 'doze|wakefulness|dream|aod|screen|brightness' | head -n 100 || true", 6_000L)
         }
 
-        val monitoredPaths = (hbmBaselines.keys + backlightNodes.filter { it.readable && it.path.endsWith("/brightness") }.map { it.path }).distinct()
+        val monitoredPaths = DynamicEnrollmentTracer.prioritizeSysfsTargets(
+            (hbmBaselines.keys + backlightNodes.filter { it.readable && it.path.endsWith("/brightness") }.map { it.path }).distinct()
+        )
 
         return Triple(
             DisplayHbmPowerAndAodInventory(

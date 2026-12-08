@@ -1,0 +1,1167 @@
+{
+  "schema_version": "1.1.0",
+  "document_type": "fod_diagnostic_report",
+  "metadata": {
+    "generated_at_iso": "2026-12-07T18:44:52.563Z",
+    "system_analysis_schema_version": "1.1.0",
+    "device_model": "Xiaomi Mi Note 10",
+    "android_release": "17",
+    "android_sdk": 37,
+    "rom_classification": "Stock / Constructeur",
+    "root_available": true
+  },
+  "executive_summary": {
+    "overall_status": "BREAKPOINT_STAGE_4_TOUCH_AND_GEOMETRY",
+    "completeness_score_percent": 100,
+    "enrollment_attempted": true,
+    "enrollment_outcome": "NO_SENSOR_RESPONSE",
+    "summary_fr": "Point de rupture identifié à l'étage STAGE_4_TOUCH_AND_GEOMETRY (Input / Touch Kernel) : Aucun événement tactile/fingerdown capturé pendant l'enrôlement."
+  },
+  "causal_pipeline_stages": [
+    {
+      "stage_index": 1,
+      "stage_id": "STAGE_1_HAL_AND_VINTF",
+      "layer": "HAL / VINTF / ELF",
+      "status": "PASS",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "HAL biométrique actif et dépendances ELF principales résolues.",
+      "evidence_refs": [
+        "hal_vintf_binder",
+        "native_binaries_elf"
+      ]
+    },
+    {
+      "stage_index": 2,
+      "stage_id": "STAGE_2_FRAMEWORK_UDFPS_CONFIG",
+      "layer": "Framework / BiometricService",
+      "status": "PASS",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Capteur détecté (UDFPS_OPTICAL) avec coordonnées UDFPS.",
+      "evidence_refs": [
+        "udfps_and_sensor"
+      ]
+    },
+    {
+      "stage_index": 3,
+      "stage_id": "STAGE_3_SYSTEMUI_OVERLAY",
+      "layer": "SystemUI / Overlays RRO",
+      "status": "PASS",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "SystemUI et overlays biométriques détectés (25 entrées).",
+      "evidence_refs": [
+        "packages_overlays_init"
+      ]
+    },
+    {
+      "stage_index": 4,
+      "stage_id": "STAGE_4_TOUCH_AND_GEOMETRY",
+      "layer": "Input / Touch Kernel",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun événement tactile/fingerdown capturé pendant l'enrôlement.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.touch_events_captured"
+      ]
+    },
+    {
+      "stage_index": 5,
+      "stage_id": "STAGE_5_ILLUMINATION_HBM_DISPLAY",
+      "layer": "Display HAL / SurfaceFlinger / HBM",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Échec d'illumination HBM/Overlay vérifié : mHbmData=null / UdfpsDisplayMode onDisabled is null / Surface disconnect -19 et sysfs HBM inchangé.",
+      "evidence_refs": [
+        "display_hbm_power_aod",
+        "dynamic_enrollment_trace.hbm_sysfs_timeline",
+        "dynamic_enrollment_trace.logcat_matched_lines"
+      ]
+    },
+    {
+      "stage_index": 6,
+      "stage_id": "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL",
+      "layer": "TEE / FingerprintService / Binder",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun challenge TEE ni callback HAL enroll observé dans la trace.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.challenge_events",
+        "dynamic_enrollment_trace.error_callbacks",
+        "dynamic_enrollment_trace.binder_error_breakdown"
+      ]
+    },
+    {
+      "stage_index": 7,
+      "stage_id": "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK",
+      "layer": "Capteur FOD & Callbacks",
+      "status": "FAIL",
+      "epistemic_status": "VERIFIED_FACT",
+      "observation": "Aucun callback d'enrôlement capteur reçu pendant la tentative.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.enroll_callbacks",
+        "dynamic_enrollment_trace.enrollment_progress_steps"
+      ]
+    }
+  ],
+  "first_breakpoint": {
+    "breakpoint_detected": true,
+    "stage_id": "STAGE_4_TOUCH_AND_GEOMETRY",
+    "layer": "Input / Touch Kernel",
+    "expected_transition": "Appui tactile capturé dans la zone du capteur pendant l'enrôlement",
+    "observed_state": "Aucun événement tactile/fingerdown capturé pendant l'enrôlement.",
+    "delta_ms_from_enroll_start": null,
+    "epistemic_status": "VERIFIED_FACT",
+    "root_cause_summary": "Aucun événement tactile/fingerdown capturé pendant l'enrôlement.",
+    "evidence_refs": [
+      "dynamic_enrollment_trace.touch_events_captured"
+    ]
+  },
+  "chronological_timeline": [],
+  "finger_down_causal_trace": {
+    "touch_window_detected": false,
+    "first_down_timestamp_sec": null,
+    "first_up_timestamp_sec": null,
+    "touch_duration_ms": null,
+    "correlated_events": [],
+    "hbm_sysfs_transition_detected": false,
+    "callback_null_errors_detected": false,
+    "hal_enroll_progress_detected": false,
+    "verdict": "Aucun appui BTN_TOUCH détecté dans getevent pendant la capture."
+  },
+  "avc_cil_synthesized_rules": [
+    {
+      "cil_statement": "(allow hal_nfc_default vendor_persist_nfc_prop (file (read)))",
+      "scontext": "hal_nfc_default",
+      "tcontext": "vendor_persist_nfc_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": true,
+      "occurrence_count": 2,
+      "sample_target_names": [
+        "u:object_r:vendor_persist_nfc_prop:s0"
+      ],
+      "sample_raw_avc": "[   21.755496] type=1400 audit(1796668558.505:77): avc:  denied  { read } for  comm=\"nfc@1.2-service\" name=\"u:object_r:vendor_persist_nfc_prop:s0\" dev=\"tmpfs\" ino=10679 scontext=u:r:hal_nfc_default:s0 tcontext=u:object_r:vendor_persist_nfc_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_camera_default vendor_persist_sensors_file (dir (search)))",
+      "scontext": "hal_camera_default",
+      "tcontext": "vendor_persist_sensors_file",
+      "tclass": "dir",
+      "permissions": [
+        "search"
+      ],
+      "is_fod_tee_display_critical": true,
+      "occurrence_count": 1,
+      "sample_target_names": [
+        "sensors"
+      ],
+      "sample_raw_avc": "[   14.599171] type=1400 audit(1796668551.348:68): avc:  denied  { search } for  comm=\"android.hardwar\" name=\"sensors\" dev=\"sdf7\" ino=16 scontext=u:r:hal_camera_default:s0 tcontext=u:object_r:vendor_persist_sensors_file:s0 tclass=dir permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_fingerprint_default default_android_hwservice (hwservice_manager (find)))",
+      "scontext": "hal_fingerprint_default",
+      "tcontext": "default_android_hwservice",
+      "tclass": "hwservice_manager",
+      "permissions": [
+        "find"
+      ],
+      "is_fod_tee_display_critical": true,
+      "occurrence_count": 1,
+      "sample_target_names": [],
+      "sample_raw_avc": "12-07 21:35:49.566   648   648 I auditd  : avc:  denied  { find } for interface=com.fingerprints.extension::IFingerprintOptical sid=u:r:hal_fingerprint_default:s0 pid=1480 scontext=u:r:hal_fingerprint_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0"
+    },
+    {
+      "cil_statement": "(allow boringssl_self_test tmpfs (chr_file (write)))",
+      "scontext": "boringssl_self_test",
+      "tcontext": "tmpfs",
+      "tclass": "chr_file",
+      "permissions": [
+        "write"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 16,
+      "sample_target_names": [],
+      "sample_raw_avc": "[    5.928063] audit: type=1400 audit(71059639.776:10): avc:  denied  { write } for  pid=653 comm=\"boringssl_self_\" path=\"/dev/kmsg_debug\" dev=\"tmpfs\" ino=1050 scontext=u:r:boringssl_self_test:s0 tcontext=u:object_r:tmpfs:s0 tclass=chr_file permissive=0"
+    },
+    {
+      "cil_statement": "(allow toolbox adb_data_file (dir (search)))",
+      "scontext": "toolbox",
+      "tcontext": "adb_data_file",
+      "tclass": "dir",
+      "permissions": [
+        "search"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 16,
+      "sample_target_names": [
+        "adb"
+      ],
+      "sample_raw_avc": "[   10.546184] type=1400 audit(71059644.393:19): avc:  denied  { search } for  comm=\"rm\" name=\"adb\" dev=\"dm-44\" ino=415 scontext=u:r:toolbox:s0 tcontext=u:object_r:adb_data_file:s0 tclass=dir permissive=0"
+    },
+    {
+      "cil_statement": "(allow surfaceflinger vendor_firmware_file (dir (search)))",
+      "scontext": "surfaceflinger",
+      "tcontext": "vendor_firmware_file",
+      "tclass": "dir",
+      "permissions": [
+        "search"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 12,
+      "sample_target_names": [
+        "firmware"
+      ],
+      "sample_raw_avc": "[   12.088930] type=1400 audit(1796668548.838:58): avc:  denied  { search } for  comm=\"surfaceflinger\" name=\"firmware\" dev=\"dm-1\" ino=712 scontext=u:r:surfaceflinger:s0 tcontext=u:object_r:vendor_firmware_file:s0 tclass=dir permissive=0"
+    },
+    {
+      "cil_statement": "(allow vendor_boringssl_self_test tmpfs (chr_file (write)))",
+      "scontext": "vendor_boringssl_self_test",
+      "tcontext": "tmpfs",
+      "tclass": "chr_file",
+      "permissions": [
+        "write"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 8,
+      "sample_target_names": [],
+      "sample_raw_avc": "[    5.580467] audit: type=1400 audit(71059639.430:5): avc:  denied  { write } for  pid=642 comm=\"boringssl_self_\" path=\"/dev/kmsg_debug\" dev=\"tmpfs\" ino=1050 scontext=u:r:vendor_boringssl_self_test:s0 tcontext=u:object_r:tmpfs:s0 tclass=chr_file permissive=0"
+    },
+    {
+      "cil_statement": "(allow zygote zygote (capability (kill)))",
+      "scontext": "zygote",
+      "tcontext": "zygote",
+      "tclass": "capability",
+      "permissions": [
+        "kill"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 8,
+      "sample_target_names": [],
+      "sample_raw_avc": "[  427.773414] type=1400 audit(1796668965.430:158): avc:  denied  { kill } for  comm=\"main\" capability=5  scontext=u:r:zygote:s0 tcontext=u:r:zygote:s0 tclass=capability permissive=0"
+    },
+    {
+      "cil_statement": "(allow rild default_prop (file (read)))",
+      "scontext": "rild",
+      "tcontext": "default_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 6,
+      "sample_target_names": [
+        "u:object_r:default_prop:s0"
+      ],
+      "sample_raw_avc": "[   14.542792] type=1400 audit(1796668551.292:66): avc:  denied  { read } for  comm=\"DispatcherModul\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=10348 scontext=u:r:rild:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_camera_default default_prop (property_service (set)))",
+      "scontext": "hal_camera_default",
+      "tcontext": "default_prop",
+      "tclass": "property_service",
+      "permissions": [
+        "set"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 5,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   15.196152] type=1107 audit(1796668551.945:71): uid=0 auid=4294967295 ses=4294967295 subj=u:r:init:s0 msg='avc:  denied  { set } for property=camera.sensor.rearMain.fuseID pid=1134 uid=1047 gid=1005 scontext=u:r:hal_camera_default:s0 tcontext=u:object_r:default_prop:s0 tclass=property_service permissive=0'"
+    },
+    {
+      "cil_statement": "(allow fsck fsck (capability (kill)))",
+      "scontext": "fsck",
+      "tcontext": "fsck",
+      "tclass": "capability",
+      "permissions": [
+        "kill"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [],
+      "sample_raw_avc": "[    6.035624] type=1400 audit(71059639.883:14): avc:  denied  { kill } for  comm=\"e2fsck\" capability=5  scontext=u:r:fsck:s0 tcontext=u:r:fsck:s0 tclass=capability permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_sensors_default default_prop (file (read)))",
+      "scontext": "hal_sensors_default",
+      "tcontext": "default_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [
+        "u:object_r:default_prop:s0"
+      ],
+      "sample_raw_avc": "[   11.680269] type=1400 audit(1796668548.432:52): avc:  denied  { read } for  comm=\"android.hardwar\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=10348 scontext=u:r:hal_sensors_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init aflags_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "aflags_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.730159] type=1400 audit(71059644.576:27): avc:  denied  { getattr } for  comm=\"init\" path=\"/debug_ramdisk/.magisk/worker/system/bin/aflags\" dev=\"dm-0\" ino=221 scontext=u:r:init:s0 tcontext=u:object_r:aflags_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init rs_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "rs_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.860588] type=1400 audit(71059644.710:30): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/bcc\" dev=\"dm-0\" ino=240 scontext=u:r:init:s0 tcontext=u:object_r:rs_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow prng_seeder tmpfs (chr_file (write)))",
+      "scontext": "prng_seeder",
+      "tcontext": "tmpfs",
+      "tclass": "chr_file",
+      "permissions": [
+        "write"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [],
+      "sample_raw_avc": "[    5.580475] audit: type=1400 audit(71059639.430:4): avc:  denied  { write } for  pid=641 comm=\"prng_seeder\" path=\"/dev/kmsg_debug\" dev=\"tmpfs\" ino=1050 scontext=u:r:prng_seeder:s0 tcontext=u:object_r:tmpfs:s0 tclass=chr_file permissive=0"
+    },
+    {
+      "cil_statement": "(allow untrusted_app_34 media_rw_data_file (file (relabelfrom)))",
+      "scontext": "untrusted_app_34",
+      "tcontext": "media_rw_data_file",
+      "tclass": "file",
+      "permissions": [
+        "relabelfrom"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [
+        "000000000_999999.f"
+      ],
+      "sample_raw_avc": "[   45.902681] type=1400 audit(1796668579.485:116): avc:  denied  { relabelfrom } for  comm=\"pool-13-thread-\" name=\"000000000_999999.f\" dev=\"dm-44\" ino=104897 scontext=u:r:untrusted_app_34:s0:c85,c257,c512,c768 tcontext=u:object_r:media_rw_data_file:s0:c85,c257,c512,c768 tclass=file permissive=0 app=tw.nekomimi.nekogram"
+    },
+    {
+      "cil_statement": "(allow vdc vdc (capability (kill)))",
+      "scontext": "vdc",
+      "tcontext": "vdc",
+      "tclass": "capability",
+      "permissions": [
+        "kill"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [],
+      "sample_raw_avc": "[    6.351281] type=1400 audit(71059640.200:16): avc:  denied  { kill } for  comm=\"vdc\" capability=5  scontext=u:r:vdc:s0 tcontext=u:r:vdc:s0 tclass=capability permissive=0"
+    },
+    {
+      "cil_statement": "(allow vendor_location xtra_control_prop (file (read)))",
+      "scontext": "vendor_location",
+      "tcontext": "xtra_control_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 4,
+      "sample_target_names": [
+        "u:object_r:xtra_control_prop:s0"
+      ],
+      "sample_raw_avc": "[   11.975136] type=1400 audit(1796668548.725:55): avc:  denied  { read } for  comm=\"loc_launcher\" name=\"u:object_r:xtra_control_prop:s0\" dev=\"tmpfs\" ino=10754 scontext=u:r:vendor_location:s0 tcontext=u:object_r:xtra_control_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_audio_default default_prop (file (read)))",
+      "scontext": "hal_audio_default",
+      "tcontext": "default_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [
+        "u:object_r:default_prop:s0"
+      ],
+      "sample_raw_avc": "[   23.728400] type=1400 audit(1796668560.478:79): avc:  denied  { read } for  comm=\"HwBinder:1128_2\" name=\"u:object_r:default_prop:s0\" dev=\"tmpfs\" ino=10348 scontext=u:r:hal_audio_default:s0 tcontext=u:object_r:default_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init atrace_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "atrace_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.858876] type=1400 audit(71059644.706:29): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/atrace\" dev=\"dm-0\" ino=233 scontext=u:r:init:s0 tcontext=u:object_r:atrace_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init blkid_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "blkid_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.861279] type=1400 audit(71059644.710:31): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/blkid\" dev=\"dm-0\" ino=243 scontext=u:r:init:s0 tcontext=u:object_r:blkid_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init bpfloader_platform_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "bpfloader_platform_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.863978] type=1400 audit(71059644.713:32): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/bpfloader\" dev=\"dm-0\" ino=256 scontext=u:r:init:s0 tcontext=u:object_r:bpfloader_platform_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init device_config_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "device_config_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.869251] type=1400 audit(71059644.716:33): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/device_config\" dev=\"dm-0\" ino=294 scontext=u:r:init:s0 tcontext=u:object_r:device_config_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init dnsmasq_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "dnsmasq_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.870581] type=1400 audit(71059644.720:34): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/dnsmasq\" dev=\"dm-0\" ino=303 scontext=u:r:init:s0 tcontext=u:object_r:dnsmasq_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init incident_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "incident_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.880410] type=1400 audit(71059644.730:35): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/incident\" dev=\"dm-0\" ino=379 scontext=u:r:init:s0 tcontext=u:object_r:incident_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init incident_helper_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "incident_helper_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.881242] type=1400 audit(71059644.730:36): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/incident_helper\" dev=\"dm-0\" ino=381 scontext=u:r:init:s0 tcontext=u:object_r:incident_helper_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init logcat_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "logcat_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.887216] type=1400 audit(71059644.736:38): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/logcat\" dev=\"dm-0\" ino=421 scontext=u:r:init:s0 tcontext=u:object_r:logcat_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init migrate_legacy_obb_data_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "migrate_legacy_obb_data_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.891387] type=1400 audit(71059644.740:39): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/migrate_legacy_obb_data\" dev=\"dm-0\" ino=445 scontext=u:r:init:s0 tcontext=u:object_r:migrate_legacy_obb_data_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init netutils_wrapper_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "netutils_wrapper_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.895913] type=1400 audit(71059644.743:40): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/netutils-wrapper-1.0\" dev=\"dm-0\" ino=476 scontext=u:r:init:s0 tcontext=u:object_r:netutils_wrapper_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init pbtombstone_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "pbtombstone_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.897430] type=1400 audit(71059644.746:41): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/pbtombstone\" dev=\"dm-0\" ino=487 scontext=u:r:init:s0 tcontext=u:object_r:pbtombstone_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init preopt2cachename_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "preopt2cachename_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.900138] type=1400 audit(71059644.750:42): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/preopt2cachename\" dev=\"dm-0\" ino=500 scontext=u:r:init:s0 tcontext=u:object_r:preopt2cachename_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init runas_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "runas_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.902979] type=1400 audit(71059644.750:43): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/run-as\" dev=\"dm-0\" ino=522 scontext=u:r:init:s0 tcontext=u:object_r:runas_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init sdcardd_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "sdcardd_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.904446] type=1400 audit(71059644.753:44): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/sdcard\" dev=\"dm-0\" ino=527 scontext=u:r:init:s0 tcontext=u:object_r:sdcardd_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init sgdisk_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "sgdisk_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.907624] type=1400 audit(71059644.756:45): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/sgdisk\" dev=\"dm-0\" ino=544 scontext=u:r:init:s0 tcontext=u:object_r:sgdisk_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init simpleperf_app_runner_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "simpleperf_app_runner_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.909252] type=1400 audit(71059644.756:47): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/simpleperf_app_runner\" dev=\"dm-0\" ino=553 scontext=u:r:init:s0 tcontext=u:object_r:simpleperf_app_runner_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init simpleperf_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "simpleperf_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.908793] type=1400 audit(71059644.756:46): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/simpleperf\" dev=\"dm-0\" ino=552 scontext=u:r:init:s0 tcontext=u:object_r:simpleperf_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init sysfs (file (write)))",
+      "scontext": "init",
+      "tcontext": "sysfs",
+      "tclass": "file",
+      "permissions": [
+        "write"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [
+        "discard_max_bytes"
+      ],
+      "sample_raw_avc": "[   11.505933] type=1400 audit(1796668548.255:51): avc:  denied  { write } for  comm=\"init\" name=\"discard_max_bytes\" dev=\"sysfs\" ino=52947 scontext=u:r:init:s0 tcontext=u:object_r:sysfs:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init tcpdump_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "tcpdump_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.912374] type=1400 audit(71059644.760:48): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/tcpdump\" dev=\"dm-0\" ino=579 scontext=u:r:init:s0 tcontext=u:object_r:tcpdump_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init tradeinmode_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "tradeinmode_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.915211] type=1400 audit(71059644.763:49): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/tradeinmode\" dev=\"dm-0\" ino=594 scontext=u:r:init:s0 tcontext=u:object_r:tradeinmode_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow init vold_prepare_subdirs_exec (file (getattr)))",
+      "scontext": "init",
+      "tcontext": "vold_prepare_subdirs_exec",
+      "tclass": "file",
+      "permissions": [
+        "getattr"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   10.919033] type=1400 audit(71059644.766:50): avc:  denied  { getattr } for  comm=\"init\" path=\"/system/bin/vold_prepare_subdirs\" dev=\"dm-0\" ino=625 scontext=u:r:init:s0 tcontext=u:object_r:vold_prepare_subdirs_exec:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow vendor_hal_gnss_qti xtra_control_prop (file (read)))",
+      "scontext": "vendor_hal_gnss_qti",
+      "tcontext": "xtra_control_prop",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [
+        "u:object_r:xtra_control_prop:s0"
+      ],
+      "sample_raw_avc": "[   11.840473] type=1400 audit(1796668548.588:54): avc:  denied  { read } for  comm=\"Loc_hal_worker\" name=\"u:object_r:xtra_control_prop:s0\" dev=\"tmpfs\" ino=10754 scontext=u:r:vendor_hal_gnss_qti:s0 tcontext=u:object_r:xtra_control_prop:s0 tclass=file permissive=0"
+    },
+    {
+      "cil_statement": "(allow vendor_init system_file (dir (relabelfrom)))",
+      "scontext": "vendor_init",
+      "tcontext": "system_file",
+      "tclass": "dir",
+      "permissions": [
+        "relabelfrom"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 2,
+      "sample_target_names": [
+        "/"
+      ],
+      "sample_raw_avc": "[    6.059623] type=1400 audit(71059639.906:15): avc:  denied  { relabelfrom } for  comm=\"init\" name=\"/\" dev=\"sdf7\" ino=2 scontext=u:r:vendor_init:s0 tcontext=u:object_r:system_file:s0 tclass=dir permissive=0"
+    },
+    {
+      "cil_statement": "(allow hal_nfc_default default_android_hwservice (hwservice_manager (find)))",
+      "scontext": "hal_nfc_default",
+      "tcontext": "default_android_hwservice",
+      "tclass": "hwservice_manager",
+      "permissions": [
+        "find"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 1,
+      "sample_target_names": [],
+      "sample_raw_avc": "12-07 21:35:48.404   648   648 I auditd  : avc:  denied  { find } for interface=vendor.nxp.nxpnfc::INxpNfc sid=u:r:hal_nfc_default:s0 pid=1158 scontext=u:r:hal_nfc_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0"
+    },
+    {
+      "cil_statement": "(allow untrusted_app system_lib_file (file (execmod)))",
+      "scontext": "untrusted_app",
+      "tcontext": "system_lib_file",
+      "tclass": "file",
+      "permissions": [
+        "execmod"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 1,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   37.702230] type=1400 audit(1796668571.282:83): avc:  denied  { execmod } for  comm=\"AppInit8\" path=\"/apex/com.android.runtime/lib64/bionic/libc.so\" dev=\"loop15\" ino=41 scontext=u:r:untrusted_app:s0:c110,c257,c512,c768 tcontext=u:object_r:system_lib_file:s0 tclass=file permissive=0 app=com.facebook.orca"
+    },
+    {
+      "cil_statement": "(allow untrusted_app_34 proc_version (file (read)))",
+      "scontext": "untrusted_app_34",
+      "tcontext": "proc_version",
+      "tclass": "file",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 1,
+      "sample_target_names": [
+        "version"
+      ],
+      "sample_raw_avc": "[   45.272105] type=1400 audit(1796668578.855:115): avc:  denied  { read } for  comm=\"SentryDeviceInf\" name=\"version\" dev=\"proc\" ino=4026532112 scontext=u:r:untrusted_app_34:s0:c85,c257,c512,c768 tcontext=u:object_r:proc_version:s0 tclass=file permissive=0 app=tw.nekomimi.nekogram"
+    },
+    {
+      "cil_statement": "(allow untrusted_app_34 rootfs (dir (read)))",
+      "scontext": "untrusted_app_34",
+      "tcontext": "rootfs",
+      "tclass": "dir",
+      "permissions": [
+        "read"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 1,
+      "sample_target_names": [
+        "/"
+      ],
+      "sample_raw_avc": "[   46.303570] type=1400 audit(1796668579.882:126): avc:  denied  { read } for  comm=\"qtMainLoopThrea\" name=\"/\" dev=\"dm-0\" ino=2 scontext=u:r:untrusted_app_34:s0:c95,c257,c512,c768 tcontext=u:object_r:rootfs:s0 tclass=dir permissive=0 app=org.freedownloadmanager.fdm"
+    },
+    {
+      "cil_statement": "(allow untrusted_app_34 system_lib_file (file (execmod)))",
+      "scontext": "untrusted_app_34",
+      "tcontext": "system_lib_file",
+      "tclass": "file",
+      "permissions": [
+        "execmod"
+      ],
+      "is_fod_tee_display_critical": false,
+      "occurrence_count": 1,
+      "sample_target_names": [],
+      "sample_raw_avc": "[   43.127304] type=1400 audit(1796668576.712:101): avc:  denied  { execmod } for  comm=\"ebook.lite:fbns\" path=\"/apex/com.android.runtime/lib64/bionic/libc.so\" dev=\"loop15\" ino=41 scontext=u:r:untrusted_app_34:s0:c92,c257,c512,c768 tcontext=u:object_r:system_lib_file:s0 tclass=file permissive=0 app=com.facebook.lite"
+    }
+  ],
+  "vendor_vs_gsi_contract_gaps": [
+    {
+      "id": "GAP_HBM_DISPLAY_BRIDGE",
+      "domain": "HBM_DISPLAY_BRIDGE",
+      "severity": "CRITICAL",
+      "vendor_expectation": "Le binaire/noyau vendor attend le contrôle HBM via : /sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui, /sys/class/drm/card0-DSI-1/disp_param, /sys/class/regulator/regulator.33/1-005d-vtouch/of_node/goodix,panel-max-fod(val=,label=u:object_r:vendor_sysfs_devicetree_soc:s0), /sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/fod_ui(val=0,label=u:object_r:vendor_sysfs_fod:s0), /sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/hbm(val=0,label=u:object_r:sysfs_hbm:s0), /sys/class/regulator/regulator.56/1-005d-iotouch/of_node/goodix,panel-max-fod(val=,label=u:object_r:vendor_sysfs_devicetree_soc:s0)",
+      "gsi_observed_state": "DisplayDeviceConfig: mHbmData=null | UdfpsDisplayMode/SurfaceView: échec activation HBM (onDisabled is null / disconnect -19) | hbm_sysfs_timeline: 0 transition pendant l'appui",
+      "blocking_effect": "Le panneau AMOLED ne passe pas en mode HBM sous le doigt : le capteur optique ne reçoit pas assez de lumière pour valider les crêtes.",
+      "evidence_refs": [
+        "proprietary_extension_audit.prop_target_path_checks",
+        "native_binaries_elf.vendor_fod_binary_strings",
+        "display_hbm_power_aod.dumpsys_display_excerpt",
+        "dynamic_enrollment_trace.hbm_sysfs_timeline"
+      ],
+      "gsi_actionable_fix": "Configurer persist.sys.hbmservice_file (ou le pont UdfpsDisplayMode côté system_ext) vers le nœud noyau réel (/sys/class/regulator/regulator.33/1-005d-vtouch/of_node/goodix,panel-max-fod) et fournir les seuils HBM dans DisplayDeviceConfig."
+    },
+    {
+      "id": "GAP_UDFPS_CALLBACK_OVERLAY",
+      "domain": "UDFPS_CALLBACK_OVERLAY",
+      "severity": "CRITICAL",
+      "vendor_expectation": "SystemUI/Settings GSI doit enregistrer IUdfpsOverlayController + UdfpsDisplayMode pour la géométrie (?,?,?) et maintenir la SurfaceView d'illumination connectée.",
+      "gsi_observed_state": "systemui_udfps_configs vide | framework_res détecté=[res:android:bool/config_biometricFrrNotificationEnabled,res:android:bool/config_is_powerbutton_fps,res:android:bool/config_dozeAlwaysOnDisplayAvailable,res:android:bool/config_dozeSupportsAodWallpaper]",
+      "blocking_effect": "Rupture de contrat Binder/UI : l'événement fingerDown est reçu par le HAL mais aucun callback UDFPS actif ni surface d'illumination n'est attaché.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.binder_error_breakdown",
+        "dynamic_enrollment_trace.error_callbacks",
+        "udfps_and_sensor.systemui_udfps_configs"
+      ],
+      "gsi_actionable_fix": "Ajouter un RRO SystemUI/Framework dans /product ou /system_ext déclarant config_udfps_sensor_location/props, config_udfps_hbm_type, config_udfps_illumination_transition_ms, et aligner le pont UdfpsController GSI."
+    },
+    {
+      "id": "GAP_HAL_VINTF_EXTENSION",
+      "domain": "HAL_VINTF_EXTENSION",
+      "severity": "CRITICAL",
+      "vendor_expectation": "Manifest vendor déclare : vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default ; Extensions HAL détectées : vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default, android.hardware.biometrics.fingerprint.IFingerprint/default",
+      "gsi_observed_state": "SELinux hwservice_manager denied (1x) : 12-07 21:35:49.566   648   648 I auditd  : avc:  denied  { find } for interface=com.fingerprints.extension::IFingerprintOptical sid=u:r:hal_fingerprint_default:s0 pid=1480 scontext | lshal indique not_registered_vintf (N) dans le manifest/matrix GSI",
+      "blocking_effect": "Les extensions propriétaires biométriques (ex. IFingerprintOptical / IGoodixFingerprintDaemon) ne sont pas reconnues ou sont bloquées par hwservice_contexts/VINTF côté GSI.",
+      "evidence_refs": [
+        "hal_vintf_binder.hidl_interfaces",
+        "selinux_permissions.avc_denials_matched",
+        "proprietary_extension_audit.vendor_extension_interfaces"
+      ],
+      "gsi_actionable_fix": "Déclarer les interfaces vendor dans /system_ext/etc/vintf/compatibility_matrix.xml, mapper l'extension dans hwservice_contexts + system_ext_sepolicy.cil, et désactiver les services compat d'autres constructeurs."
+    },
+    {
+      "id": "GAP_ENROLL_COMPLETION",
+      "domain": "ENROLL_COMPLETION",
+      "severity": "CRITICAL",
+      "vendor_expectation": "Après appui tactile et illumination HBM, le HAL doit retourner onEnrollResult(remaining=N..0) et incrémenter le compteur d'empreintes.",
+      "gsi_observed_state": "0 onEnrollResult et 0 progression dans dumpsys (inconnu -> inconnu).",
+      "blocking_effect": "Le HAL capteur détecte le doigt physiquement mais rejette l'acquisition optique sans produire de modèle biométrique.",
+      "evidence_refs": [
+        "dynamic_enrollment_trace.enroll_callbacks",
+        "dynamic_enrollment_trace.enrollment_progress_steps"
+      ],
+      "gsi_actionable_fix": "Corriger en priorité GAP_HBM_DISPLAY_BRIDGE, GAP_UDFPS_CALLBACK_OVERLAY et GAP_TEE_PERSIST_SELINUX pour que le capteur lise une image nette."
+    }
+  ],
+  "cross_rom_diff": null,
+  "verified_facts": [
+    {
+      "id": "FACT_ROOT",
+      "category": "environnement",
+      "statement": "Accès root vérifié (uid=0)",
+      "exact_path_or_key": "/product/bin/su",
+      "observed_value": "uid=0(root) gid=0(root) groups=0(root) context=u:r:magisk:s0",
+      "evidence_ref": "metadata.root_granted"
+    },
+    {
+      "id": "FACT_ROM_CLASS",
+      "category": "build",
+      "statement": "ROM Stock / Custom ROM détectée",
+      "exact_path_or_key": "ro.system.build.fingerprint",
+      "observed_value": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "evidence_ref": "metadata.gsi_indicators"
+    },
+    {
+      "id": "FACT_HAL_REG",
+      "category": "hal",
+      "statement": "Interface HAL biométrique enregistrée (HIDL/AIDL)",
+      "exact_path_or_key": "lshal / service list",
+      "observed_value": "hidl=25, aidl=16",
+      "evidence_ref": "hal_vintf_binder"
+    },
+    {
+      "id": "FACT_UDFPS_CONFIG",
+      "category": "udfps",
+      "statement": "Configuration UDFPS présente (UDFPS_OPTICAL)",
+      "exact_path_or_key": "dumpsys fingerprint / props / overlays",
+      "observed_value": "_pendingAuthenticateRequest: AuthenticationRequest(uiEvent=FACE_AUTH_TRIGGERED_UDFPS_POINTER_DOWN, fallbackToDetection=false)",
+      "evidence_ref": "udfps_and_sensor"
+    },
+    {
+      "id": "FACT_SELINUX_AVC",
+      "category": "selinux",
+      "statement": "7 refus SELinux avc: denied liés à la biométrie/FOD/TEE détectés (47 règles CIL synthétisées)",
+      "exact_path_or_key": "dmesg / logcat avc",
+      "observed_value": "12-07 21:35:49.566   648   648 I auditd  : avc:  denied  { find } for interface=com.fingerprints.extension::IFingerprintOptical sid=u:r:hal_fingerprint_default:s0 pid=1480 scontext=u:r:hal_fingerprint_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0",
+      "evidence_ref": "selinux_permissions.avc_denials_matched"
+    }
+  ],
+  "inaccessible_information": [
+    {
+      "id": "INACC_SYSFS_1",
+      "target": "/sys/class/touch/tp_dev/fod_test",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "head: /sys/class/touch/tp_dev/fod_test: I/O error",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_2",
+      "target": "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_41_06_0a_fhd_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "non lisible",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_3",
+      "target": "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_eb_f10_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "non lisible",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_4",
+      "target": "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "non lisible",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_5",
+      "target": "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,samsung-prepare-hbm",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "non lisible",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_6",
+      "target": "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "non lisible",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    },
+    {
+      "id": "INACC_SYSFS_7",
+      "target": "/sys/devices/virtual/touch/tp_dev/fod_test",
+      "collector_id": "find_hbm_fod_sysfs",
+      "reason": "head: /sys/devices/virtual/touch/tp_dev/fod_test: I/O error",
+      "impact_on_diagnostic": "Impossible de vérifier directement la valeur HBM/FOD sur ce nœud noyau."
+    }
+  ],
+  "anomalies_and_dependencies": [
+    {
+      "id": "ANOM_SELINUX_AVC",
+      "component": "selinux",
+      "anomaly_type": "AVC_DENIED",
+      "severity": "HIGH",
+      "epistemic_status": "VERIFIED_FACT",
+      "details": "Refus SELinux détectés (7), incluant 3 règle(s) critique(s) FOD/TEE/Display.",
+      "evidence_refs": [
+        "selinux_permissions.avc_denials_matched",
+        "avc_cil_synthesized_rules"
+      ]
+    }
+  ],
+  "hypotheses_ranked": [
+    {
+      "id": "HYP_VENDOR_EXTENSION_CONTRACT_GAP",
+      "rank": 1,
+      "confidence_score": 0.91,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Rupture de contrat extension HAL / VINTF entre Vendor et GSI",
+      "explanation": "Manifest vendor déclare : vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default ; Extensions HAL détectées : vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default, android.hardware.biometrics.fingerprint.IFingerprint/default État GSI : SELinux hwservice_manager denied (1x) : 12-07 21:35:49.566   648   648 I auditd  : avc:  denied  { find } for interface=com.fingerprints.extension::IFingerprintOptical sid=u:r:hal_fingerprint_default:s0 pid=1480 scontext | lshal indique not_registered_vintf (N) dans le manifest/matrix GSI",
+      "supporting_evidence": [
+        "Les extensions propriétaires biométriques (ex. IFingerprintOptical / IGoodixFingerprintDaemon) ne sont pas reconnues ou sont bloquées par hwservice_contexts/VINTF côté GSI.",
+        "SELinux hwservice_manager denied (1x) : 12-07 21:35:49.566   648   648 I auditd  : avc:  denied  { find } for interface=com.fingerprints.extension::IFingerprintOptical sid=u:r:hal_fingerprint_default:s0 pid=1480 scontext | lshal indique not_registered_vintf (N) dans le manifest/matrix GSI"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "lshal | grep -iE 'fingerprint|goodix|fpc'; dmesg | grep -i 'hwservice'"
+    },
+    {
+      "id": "HYP_HBM_BRIDGE_MISSING",
+      "rank": 2,
+      "confidence_score": 0.9,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Absence de déclenchement HBM / illumination FOD par SystemUI ou Display HAL",
+      "explanation": "Lors de l'appui tactile sur le capteur optique, aucun nœud sysfs HBM/FOD ni dimlayer SurfaceFlinger n'a basculé à l'état actif, empêchant le capteur optique de lire les crêtes digitales.",
+      "supporting_evidence": [
+        "Aucun changement détecté sur [/sys/class/regulator/regulator.33/1-005d-vtouch/of_node/goodix,panel-max-fod, /sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/fod_ui, /sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/hbm] durant la capture"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "dumpsys SurfaceFlinger | grep -iE 'hbm|fod|dim'"
+    },
+    {
+      "id": "HYP_SELINUX_GSI_POLICY",
+      "rank": 3,
+      "confidence_score": 0.87,
+      "epistemic_status": "HYPOTHESIS",
+      "title": "Blocage SELinux entre domaine system/system_ext/tee et ressources FOD vendor",
+      "explanation": "Des refus avc: denied empêchent le HAL, qseecomd (TEE) ou SystemUI d'accéder aux hwservices ou à /mnt/vendor/persist.",
+      "supporting_evidence": [
+        "(allow hal_nfc_default vendor_persist_nfc_prop (file (read)))",
+        "(allow hal_camera_default vendor_persist_sensors_file (dir (search)))",
+        "(allow hal_fingerprint_default default_android_hwservice (hwservice_manager (find)))"
+      ],
+      "contradicting_evidence": [],
+      "verification_command": "dmesg | grep 'avc: denied' | grep -iE 'fingerprint|hbm|fod|tee|qseecom|IFingerprint'"
+    }
+  ],
+  "gsi_minimal_patch_recommendations": [
+    {
+      "id": "PATCH_GSI_HBM_SYSFS_BRIDGE",
+      "priority": "CRITICAL",
+      "target_partition_scope": "system_ext / system",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Configurer le pont HBM / Display FOD dans SystemUI / Treble",
+      "rationale": "Sous GSI, le framework AOSP ne pilote pas les nœuds sysfs propriétaires constructeur (hbm, fod_ui, disp_param) sans UdfpsDisplayMode/bridge côté system_ext.",
+      "patch_type": "SYSTEM_EXT_UDFPS_HBM_BRIDGE",
+      "exact_target": "/sys/class/regulator/regulator.33/1-005d-vtouch/of_node/goodix,panel-max-fod",
+      "proposed_change": "Relier UdfpsController/UdfpsDisplayMode (ou propriété Treble/phh dédiée) au nœud sysfs HBM réel identifié, sans modifier vendor ni boot.",
+      "verification_steps": [
+        "Relancer FOD Analyzer pendant un enrôlement et vérifier hbm_sysfs_timeline[].changed_from_baseline == true"
+      ]
+    },
+    {
+      "id": "PATCH_GSI_SEPOLICY_SYSTEM_EXT",
+      "priority": "HIGH",
+      "target_partition_scope": "system_ext/etc/selinux",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Ajouter 3 règle(s) CIL synthétisée(s) dans system_ext_sepolicy.cil",
+      "rationale": "Autorise uniquement les permissions Binder/hwservice/persist strictement observées dans avc_cil_synthesized_rules sans affaiblir SELinux ni toucher à vendor.",
+      "patch_type": "SYSTEM_EXT_CIL_POLICY",
+      "exact_target": "/system_ext/etc/selinux/system_ext_sepolicy.cil",
+      "proposed_change": "(allow hal_nfc_default vendor_persist_nfc_prop (file (read)))\n(allow hal_camera_default vendor_persist_sensors_file (dir (search)))\n(allow hal_fingerprint_default default_android_hwservice (hwservice_manager (find)))",
+      "verification_steps": [
+        "Vérifier que avc_denials_matched tombe à 0 après ajout des règles CIL dans system_ext"
+      ]
+    },
+    {
+      "id": "PATCH_GSI_EXTENSION_CONTRACT",
+      "priority": "CRITICAL",
+      "target_partition_scope": "system_ext",
+      "requires_vendor_or_boot_modification": false,
+      "title": "Aligner les extensions HAL & VINTF côté system_ext vis-à-vis du vendor",
+      "rationale": "Les extensions propriétaires biométriques (ex. IFingerprintOptical / IGoodixFingerprintDaemon) ne sont pas reconnues ou sont bloquées par hwservice_contexts/VINTF côté GSI.",
+      "patch_type": "SYSTEM_EXT_VINTF_AND_HWSERVICE",
+      "exact_target": "/system_ext/etc/vintf/compatibility_matrix.xml & /system_ext/etc/selinux/hwservice_contexts",
+      "proposed_change": "Déclarer les interfaces vendor dans /system_ext/etc/vintf/compatibility_matrix.xml, mapper l'extension dans hwservice_contexts + system_ext_sepolicy.cil, et désactiver les services compat d'autres constructeurs.",
+      "verification_steps": [
+        "Vérifier l'absence de 'not_registered_vintf (N)' dans lshal et 0 refus hwservice_manager"
+      ]
+    }
+  ],
+  "comparison_signature": {
+    "rom_classification": "STOCK",
+    "android_sdk": 37,
+    "vndk_version": null,
+    "hal_interfaces": [
+      "android.hardware.graphics.allocator@3.0::IAllocator/default",
+      "android.hardware.graphics.allocator@4.0::IAllocator/default",
+      "android.hardware.graphics.composer@2.1::IComposer/default",
+      "android.hardware.graphics.composer@2.2::IComposer/default",
+      "android.hardware.graphics.composer@2.3::IComposer/default",
+      "android.hardware.graphics.composer@2.4::IComposer/default",
+      "android.hardware.graphics.mapper@3.0::I*/*",
+      "android.hardware.graphics.mapper@4.0::I*/*",
+      "android.hidl.allocator@1.0::IAllocator/ashmem",
+      "android.hidl.base@1.0::IBase/wifidisplaysession",
+      "android.hidl.base@1.0::IBase/wifidisplaysessionaudiotrack",
+      "android.hidl.base@1.0::IBase/wifidisplaysessionimagetrack",
+      "android.hidl.base@1.0::IBase/wifidisplaysessionvideotrack",
+      "android.hidl.memory@1.0::IMapper/ashmem",
+      "vendor.display.config@2.0::IDisplayConfig/default",
+      "vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default",
+      "vendor.qti.hardware.display.allocator@3.0::IQtiAllocator/default",
+      "vendor.qti.hardware.display.allocator@4.0::IQtiAllocator/default",
+      "vendor.qti.hardware.display.mapper@4.0::IQtiMapper/default",
+      "vendor.qti.hardware.wifidisplaysession@1.0::IWifiDisplaySession/wifidisplaysession",
+      "vendor.qti.hardware.wifidisplaysession@1.0::IWifiDisplaySessionAudioTrack/wifidisplaysessionaudiotrack",
+      "vendor.qti.hardware.wifidisplaysession@1.0::IWifiDisplaySessionImageTrack/wifidisplaysessionimagetrack",
+      "vendor.qti.hardware.wifidisplaysession@1.0::IWifiDisplaySessionVideoTrack/wifidisplaysessionvideotrack"
+    ],
+    "aidl_services": [
+      "SurfaceFlinger",
+      "SurfaceFlingerAIDL",
+      "android.hardware.biometrics.fingerprint.IFingerprint/default",
+      "android.hardware.power.IPower/default",
+      "auth",
+      "biometric",
+      "color_display",
+      "display",
+      "fingerprint",
+      "lineagelivedisplay",
+      "power",
+      "powerstats",
+      "refresh_rate_ext",
+      "vendor.lineage.livedisplay.IPictureAdjustment/default",
+      "vendor.lineage.livedisplay.ISunlightEnhancement/default",
+      "window"
+    ],
+    "sensor_type_inferred": "UDFPS_OPTICAL",
+    "udfps_coordinates": [
+      "540,1810,95"
+    ],
+    "missing_elf_libraries": [],
+    "hbm_sysfs_paths": [
+      "/sys/class/i2c-adapter/i2c-1/1-005d/of_node/goodix,panel-max-fod",
+      "/sys/class/i2c-adapter/i2c-1/of_node/goodix@5d/goodix,panel-max-fod",
+      "/sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/fod_ui",
+      "/sys/class/regulator/regulator.21/soc:qcom,dsi-display-vddio/hbm",
+      "/sys/class/regulator/regulator.26/soc:qcom,dsi-display-vdda-3p3/fod_ui",
+      "/sys/class/regulator/regulator.26/soc:qcom,dsi-display-vdda-3p3/hbm",
+      "/sys/class/regulator/regulator.33/1-005d-vtouch/of_node/goodix,panel-max-fod",
+      "/sys/class/regulator/regulator.56/1-005d-iotouch/of_node/goodix,panel-max-fod",
+      "/sys/class/touch/tp_dev/fod_test",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_k6_38_0c_0a_fhd_dsc_video/mi,mdss-dsi-doze-hbm-brightness-value",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_k6_38_0c_0a_fhd_dsc_video/qcom,mdss-dsi-panel-hbm-off-51-index",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_k6_38_0e_0b_fhd_dsc_video/mi,mdss-dsi-doze-hbm-brightness-value",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_k6_38_0e_0b_fhd_dsc_video/qcom,mdss-dsi-panel-hbm-off-51-index",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,disp-doze-hbm-backlight",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,disp-fod-dim-lut",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,disp-fod-off-dimming-delay",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_ea_f10_cmd/qcom,samsung-prepare-hbm",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_eb_f10_cmd/qcom,disp-doze-hbm-backlight",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_eb_f10_cmd/qcom,disp-fod-dim-lut",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_eb_f10_cmd/qcom,disp-fod-off-dimming-delay",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_ss_fhd_eb_f10_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,disp-doze-hbm-backlight",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,disp-fod-dim-lut",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,disp-fod-off-dimming-delay",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,mdss-dsi-panel-fod-off-51-index",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_36_02_0b_fhd_cmd/qcom,mdss-dsi-panel-hbm-off-51-index",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_41_06_0a_fhd_cmd/qcom,disp-doze-hbm-backlight",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_41_06_0a_fhd_cmd/qcom,disp-fod-dim-lut",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_41_06_0a_fhd_cmd/qcom,disp-fod-off-dimming-delay",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_41_06_0a_fhd_cmd/qcom,mdss-dsi-panel-fod-dimlayer-enabled",
+      "/sys/devices/platform/soc/of_node/qcom,mdss_dsi_xiaomi_f4_42_06_0c_fhd_cmd/qcom,disp-fod-off-dimming-delay",
+      "/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui",
+      "/sys/devices/platform/soc/soc:qcom,dsi-display/hbm",
+      "/sys/devices/virtual/touch/tp_dev/fod_test"
+    ],
+    "active_overlays": [
+      "[x] android.overlay.angle",
+      "[x] co.aospa.sense.settings.overlay",
+      "[x] com.android.documentsui.overlay",
+      "[x] com.android.internal.systemui.navbar.gestural",
+      "[x] com.android.networkstack.overlay",
+      "[x] com.android.permissioncontroller.overlay",
+      "[x] com.android.settings.mist.overlay",
+      "[x] com.android.systemui.auto_generated_rro_product__",
+      "[x] com.android.systemui.auto_generated_rro_vendor__",
+      "[x] com.android.systemui.hide.smartspace",
+      "[x] com.android.systemui:accent",
+      "[x] com.android.systemui:dynamic",
+      "[x] com.android.systemui:neutral",
+      "[x] com.nikgapps.overlay.gmscore",
+      "[x] org.evolution.overlay.nfc.module"
+    ],
+    "avc_denials_count": 7,
+    "key_properties": {
+      "persist.vendor.sys.fp.fod.large_field": "0",
+      "ro.hardware.fp.udfps": "true",
+      "bluetooth.profile.hfp.ag.enabled": "true",
+      "init.svc.vendor.fingerprint-default": "running",
+      "init.svc_debug_pid.vendor.fingerprint-default": "1480",
+      "persist.vendor.fingerprint.sensor_location": "540|1810|95",
+      "persist.vendor.fingerprint.type": "udfps_optical",
+      "persist.vendor.sys.fp.expolevel": "0x80",
+      "persist.vendor.sys.fp.info": "0xff00004304000000",
+      "persist.vendor.sys.fp.module": "Ofilm",
+      "persist.vendor.sys.fp.mulexposupport": "1",
+      "persist.vendor.sys.fp.uid": "51305554-36312E01-87837C64-71A20000",
+      "persist.vendor.sys.fp.vendor": "goodix_fod",
+      "ro.bootimage.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.boottime.vendor.fingerprint-default": "12700969336",
+      "ro.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.build.version.preview_sdk_fingerprint": "REL",
+      "ro.odm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.odm_dlkm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.product.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.system.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.system_ext.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.vendor.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "ro.vendor_dlkm.build.fingerprint": "Xiaomi/tucana/tucana:17/CP2A.260605.016/1792438068:user/test-keys",
+      "vendor.audio.feature.hfp.enable": "true"
+    },
+    "stages_passed": [
+      "STAGE_1_HAL_AND_VINTF",
+      "STAGE_2_FRAMEWORK_UDFPS_CONFIG",
+      "STAGE_3_SYSTEMUI_OVERLAY"
+    ],
+    "first_breakpoint_stage": "STAGE_4_TOUCH_AND_GEOMETRY"
+  }
+}

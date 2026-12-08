@@ -246,12 +246,18 @@ class FodCausalAnalyzer {
 
         // 3. Dynamic trace evaluation (with strict false-positive filtering)
         val trace = analysis.dynamicEnrollmentTrace
+        val liveCaptureErrorLine = trace.eventLogsMatched.firstOrNull { it.startsWith("live_capture_start_error:") }
+        val liveCaptureUnavailable = trace.enrollmentAttempted &&
+            trace.captureDurationMs == 0L &&
+            trace.touchEventsCaptured.isEmpty() &&
+            trace.logcatMatchedLines.isEmpty()
         val timeline = buildChronologicalTimeline(trace)
         val hasTouch = trace.touchEventsCaptured.isNotEmpty() ||
             trace.logcatMatchedLines.any { it.contains("fingerdown", true) || it.contains("onPointerDown", true) || it.contains("sendUdfpsPointerDown", true) }
 
         val hbmChanged = trace.hbmSysfsTimeline.any {
             it.changedFromBaseline &&
+                !it.path.contains("/of_node/", ignoreCase = true) &&
                 !it.path.endsWith("/fod_test") &&
                 !StaticSystemCollector.isSysfsErrorOutput(it.value)
         }
@@ -260,7 +266,7 @@ class FodCausalAnalyzer {
             (ll.contains("udfpsdisplaymode") && ll.contains("ondisabled is null")) ||
                 (ll.contains("bufferqueueproducer") && ll.contains("disconnect: not connected")) ||
                 ll.contains("error -19 (no_init)")
-        } || analysis.displayHbmPowerAod.dumpsysDisplayExcerpt.contains("mHbmData=null", ignoreCase = true)
+        }
 
         val hbmLogTriggered = trace.logcatMatchedLines.any { l ->
             val ll = l.lowercase()
@@ -320,10 +326,11 @@ class FodCausalAnalyzer {
                 analysis.udfpsAndSensor.systemUiServiceDumpExcerpt.isNotBlank() ||
                 analysis.packagesOverlaysInit.overlayListMatched.isNotEmpty() ||
                 hasUdfpsCoords)
-        val stage4Ok = !trace.enrollmentAttempted || hasTouch
-        val stage5Ok = !trace.enrollmentAttempted || hbmChanged || (hbmLogTriggered && !hbmFatalUiFailure)
-        val stage6Ok = !trace.enrollmentAttempted || (hasChallenge && !hasBlockingError)
-        val stage7Ok = !trace.enrollmentAttempted || (hasRealEnrollProgress && !hasCallbackNullError)
+        val stage4Ok = !trace.enrollmentAttempted || liveCaptureUnavailable || hasTouch
+        val stage5Ok = !trace.enrollmentAttempted || liveCaptureUnavailable || hbmChanged || (hbmLogTriggered && !hbmFatalUiFailure)
+        val stage6Ok = !trace.enrollmentAttempted || liveCaptureUnavailable || (hasChallenge && !hasBlockingError)
+        val stage7Ok = !trace.enrollmentAttempted || (hasRealEnrollProgress && !hasCallbackNullError) ||
+            (liveCaptureUnavailable && !hasBlockingError)
 
         val stages = listOf(
             CausalStageResult(
@@ -373,12 +380,14 @@ class FodCausalAnalyzer {
                 layer = "Input / Touch Kernel",
                 status = when {
                     !trace.enrollmentAttempted -> "SKIPPED"
+                    liveCaptureUnavailable -> "INACCESSIBLE"
                     stage4Ok -> "PASS"
                     else -> "FAIL"
                 },
-                epistemicStatus = if (trace.enrollmentAttempted) EpistemicStatus.VERIFIED_FACT else EpistemicStatus.INACCESSIBLE,
+                epistemicStatus = if (trace.enrollmentAttempted && !liveCaptureUnavailable) EpistemicStatus.VERIFIED_FACT else EpistemicStatus.INACCESSIBLE,
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
+                    liveCaptureUnavailable -> "Capture live indisponible (durée=0ms${liveCaptureErrorLine?.let { ", $it" }.orEmpty()})."
                     stage4Ok -> "${trace.touchEventsCaptured.size} événements tactiles capturés pendant l'enrôlement."
                     else -> "Aucun événement tactile/fingerdown capturé pendant l'enrôlement."
                 },
@@ -390,18 +399,20 @@ class FodCausalAnalyzer {
                 layer = "Display HAL / SurfaceFlinger / HBM",
                 status = when {
                     !trace.enrollmentAttempted -> "SKIPPED"
+                    liveCaptureUnavailable -> "INACCESSIBLE"
                     stage5Ok -> "PASS"
                     else -> "FAIL"
                 },
                 epistemicStatus = when {
-                    !trace.enrollmentAttempted -> EpistemicStatus.INACCESSIBLE
+                    !trace.enrollmentAttempted || liveCaptureUnavailable -> EpistemicStatus.INACCESSIBLE
                     analysis.displayHbmPowerAod.hbmAndFodSysfsNodes.isEmpty() && !hbmLogTriggered && !hbmFatalUiFailure -> EpistemicStatus.HYPOTHESIS
                     else -> EpistemicStatus.VERIFIED_FACT
                 },
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
+                    liveCaptureUnavailable -> "Capture HBM live indisponible (durée=0ms)."
                     hbmChanged -> "Transition sysfs HBM/luminosité observée (${trace.hbmSysfsTimeline.count { it.changedFromBaseline }} échantillons modifiés)."
-                    hbmFatalUiFailure -> "Échec d'illumination HBM/Overlay vérifié : mHbmData=null / UdfpsDisplayMode onDisabled is null / Surface disconnect -19 et sysfs HBM inchangé."
+                    hbmFatalUiFailure -> "Échec d'illumination HBM/Overlay vérifié : UdfpsDisplayMode onDisabled is null / Surface disconnect -19 et sysfs HBM inchangé."
                     hbmLogTriggered -> "Activité HBM/dimlayer observée dans les logs Display/SystemUI."
                     else -> "Aucune activation HBM ni transition sur les nœuds FOD sysfs pendant l'appui tactile."
                 },
@@ -413,12 +424,14 @@ class FodCausalAnalyzer {
                 layer = "TEE / FingerprintService / Binder",
                 status = when {
                     !trace.enrollmentAttempted -> "SKIPPED"
+                    liveCaptureUnavailable -> "INACCESSIBLE"
                     stage6Ok -> "PASS"
                     else -> "FAIL"
                 },
-                epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                epistemicStatus = if (trace.enrollmentAttempted && !liveCaptureUnavailable) EpistemicStatus.VERIFIED_FACT else EpistemicStatus.INACCESSIBLE,
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
+                    liveCaptureUnavailable -> "Trace logcat/Binder live indisponible (durée=0ms)."
                     hasBlockingError -> "Rupture Binder/Callback durant l'enrôlement : ${trace.binderErrorBreakdown.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
                     hasChallenge -> "Challenge TEE / appel enroll observé (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
                     else -> "Aucun challenge TEE ni callback HAL enroll observé dans la trace."
@@ -431,14 +444,17 @@ class FodCausalAnalyzer {
                 layer = "Capteur FOD & Callbacks",
                 status = when {
                     !trace.enrollmentAttempted -> "SKIPPED"
+                    hasRealEnrollProgress && !hasCallbackNullError -> "PASS"
+                    liveCaptureUnavailable -> "INACCESSIBLE"
                     stage7Ok -> "PASS"
                     else -> "FAIL"
                 },
-                epistemicStatus = EpistemicStatus.VERIFIED_FACT,
+                epistemicStatus = if (trace.enrollmentAttempted && (!liveCaptureUnavailable || hasRealEnrollProgress)) EpistemicStatus.VERIFIED_FACT else EpistemicStatus.INACCESSIBLE,
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     hasEnrollSuccess -> "Enrôlement complété (remaining=0) avec callbacks HAL valides."
                     hasRealEnrollProgress -> "Progression d'enrôlement vérifiée (onEnrollResult / incrément dumpsys)."
+                    liveCaptureUnavailable -> "Capture live indisponible et aucun incrément d'empreinte détecté dans dumpsys."
                     hasVendorAcquireHintOnly -> "Seuls des indices onAcquired vendor ont été émis sans aucun onEnrollResult ni incrément d'empreinte."
                     else -> "Aucun callback d'enrôlement capteur reçu pendant la tentative."
                 },
@@ -485,6 +501,8 @@ class FodCausalAnalyzer {
             hbmChanged = hbmChanged,
             hasCallbackNullError = hasCallbackNullError,
             hasRealEnrollProgress = hasRealEnrollProgress,
+            liveCaptureUnavailable = liveCaptureUnavailable,
+            liveCaptureErrorLine = liveCaptureErrorLine,
         )
         val crossRomDiff = referenceAnalysis?.let { CrossRomDiffEngine.compare(it, analysis) }
         val vendorVsGsiGaps = buildVendorVsGsiContractGaps(
@@ -495,6 +513,7 @@ class FodCausalAnalyzer {
             teeUnlabeledPersist = teeUnlabeledPersist,
             hasRealEnrollProgress = hasRealEnrollProgress,
             hasVendorAcquireHintOnly = hasVendorAcquireHintOnly,
+            liveCaptureUnavailable = liveCaptureUnavailable,
         )
 
         // 7. Ranked Hypotheses & Minimal GSI Patch Recommendations (zero vendor/boot edits)
@@ -507,6 +526,7 @@ class FodCausalAnalyzer {
             hbmLogTriggered = hbmLogTriggered && !hbmFatalUiFailure,
             hasCallbackNullError = hasCallbackNullError,
             teeUnlabeledPersist = teeUnlabeledPersist,
+            liveCaptureUnavailable = liveCaptureUnavailable,
             cilRules = cilRules,
             crossRomDiff = crossRomDiff,
             vendorVsGsiGaps = vendorVsGsiGaps,
@@ -522,6 +542,8 @@ class FodCausalAnalyzer {
             !analysis.metadata.rootGranted -> "PARTIAL_NO_ROOT"
             firstBreakpoint.breakpointDetected -> "BREAKPOINT_${firstBreakpoint.stageId}"
             !trace.enrollmentAttempted -> "STATIC_ONLY_OK"
+            liveCaptureUnavailable && hasRealEnrollProgress -> "ENROLLED_WITHOUT_LIVE_TRACE"
+            liveCaptureUnavailable -> "PARTIAL_LIVE_CAPTURE_UNAVAILABLE"
             hasBlockingError -> "ENROLL_WITH_ERRORS"
             else -> "FOD_CHAIN_OPERATIONAL"
         }
@@ -530,15 +552,21 @@ class FodCausalAnalyzer {
             !trace.enrollmentAttempted -> "NOT_ATTEMPTED"
             hasEnrollSuccess -> "SUCCESS"
             hasRealEnrollProgress && !hasBlockingError -> "PARTIAL_ENROLLED"
+            liveCaptureUnavailable -> "LIVE_CAPTURE_UNAVAILABLE"
             hasBlockingError -> "FAILED_WITH_CALLBACK_ERROR"
             hasVendorAcquireHintOnly -> "FAILED_ACQUIRED_ONLY_NO_PROGRESS"
             else -> "NO_SENSOR_RESPONSE"
         }
 
-        val summaryFr = if (firstBreakpoint.breakpointDetected) {
-            "Point de rupture identifié à l'étage ${firstBreakpoint.stageId} (${firstBreakpoint.layer}) : ${firstBreakpoint.rootCauseSummary}"
-        } else {
-            "Chaîne FOD vérifiée sans point de rupture bloquant (${verifiedFacts.size} faits vérifiés, ${vendorVsGsiGaps.size} écart(s) Vendor/GSI)."
+        val summaryFr = when {
+            firstBreakpoint.breakpointDetected ->
+                "Point de rupture identifié à l'étage ${firstBreakpoint.stageId} (${firstBreakpoint.layer}) : ${firstBreakpoint.rootCauseSummary}"
+            liveCaptureUnavailable && hasRealEnrollProgress ->
+                "Enrôlement confirmé dans dumpsys malgré l'échec de démarrage du tracer live (${liveCaptureErrorLine ?: "durée=0ms"})."
+            liveCaptureUnavailable ->
+                "Audit statique complet ; la capture dynamique live n'a pas démarré (${liveCaptureErrorLine ?: "durée=0ms"})."
+            else ->
+                "Chaîne FOD vérifiée sans point de rupture bloquant (${verifiedFacts.size} faits vérifiés, ${vendorVsGsiGaps.size} écart(s) Vendor/GSI)."
         }
 
         val signature = ComparisonSignature(
@@ -600,6 +628,8 @@ class FodCausalAnalyzer {
         hbmChanged: Boolean,
         hasCallbackNullError: Boolean,
         hasRealEnrollProgress: Boolean,
+        liveCaptureUnavailable: Boolean,
+        liveCaptureErrorLine: String?,
     ): FingerDownCausalTrace {
         val touchEvents = trace.touchEventsCaptured
         val downEv = touchEvents.firstOrNull {
@@ -694,6 +724,7 @@ class FodCausalAnalyzer {
 
         val verdict = when {
             !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
+            liveCaptureUnavailable -> "Capture live non démarrée (durée=0ms${liveCaptureErrorLine?.let { " — $it" }.orEmpty()})."
             downEv == null -> "Aucun appui BTN_TOUCH détecté dans getevent pendant la capture."
             !hbmChanged && hasCallbackNullError -> "Rupture critique durant l'appui (${durationMs ?: 0}ms) : callback UDFPS nul (sendUdfpsPointerDown / onDisabled is null) et aucune transition HBM sysfs."
             !hbmChanged && !hasRealEnrollProgress -> "Appui tactile capturé (${durationMs ?: 0}ms), mais aucune illumination HBM sysfs ni progression onEnrollResult."
@@ -722,20 +753,28 @@ class FodCausalAnalyzer {
         teeUnlabeledPersist: Boolean,
         hasRealEnrollProgress: Boolean,
         hasVendorAcquireHintOnly: Boolean,
+        liveCaptureUnavailable: Boolean,
     ): List<VendorVsGsiContractGap> {
         val gaps = mutableListOf<VendorVsGsiContractGap>()
         val trace = analysis.dynamicEnrollmentTrace
-        val vendorSysfsRefs = analysis.nativeBinariesElf.vendorFodBinaryStrings
-            .flatMap { it.sysfsAndDevPaths }
+        val vendorSysfsRefs = DynamicEnrollmentTracer.prioritizeSysfsTargets(
+            analysis.nativeBinariesElf.vendorFodBinaryStrings
+                .flatMap { it.sysfsAndDevPaths }
+                .filter {
+                    val l = it.lowercase()
+                    l.contains("hbm") || l.contains("fod") || l.contains("disp_param") || l.contains("dimlayer") || l.contains("brightness")
+                }
+        )
+        val liveKernelNodeMap = (analysis.displayHbmPowerAod.hbmAndFodSysfsNodes + analysis.displayHbmPowerAod.drmDisplayNodes)
             .filter {
-                val l = it.lowercase()
-                l.contains("hbm") || l.contains("fod") || l.contains("disp_param") || l.contains("dimlayer") || l.contains("brightness")
+                it.readable &&
+                    !it.path.contains("/of_node/", ignoreCase = true) &&
+                    !it.path.endsWith("/fod_test") &&
+                    (it.path.contains("hbm", true) || it.path.contains("fod", true) || it.path.endsWith("disp_param") || it.path.endsWith("/brightness"))
             }
-            .distinct()
-        val liveKernelHbmNodes = (analysis.displayHbmPowerAod.hbmAndFodSysfsNodes + analysis.displayHbmPowerAod.drmDisplayNodes)
-            .filter { it.readable && !it.path.endsWith("/fod_test") && (it.path.contains("hbm", true) || it.path.contains("fod", true) || it.path.endsWith("disp_param")) }
-            .map { "${it.path}(val=${it.value},label=${it.selinuxLabel})" }
-            .distinct()
+            .associateBy { it.path }
+        val liveKernelHbmNodes = DynamicEnrollmentTracer.prioritizeSysfsTargets(liveKernelNodeMap.keys.toList())
+            .mapNotNull { p -> liveKernelNodeMap[p]?.let { "${it.path}(val=${it.value},label=${it.selinuxLabel})" } }
 
         val brokenTargets = analysis.proprietaryExtensionAudit?.propTargetPathChecks?.filter { !it.exists }.orEmpty()
         val hasNullHbmData = analysis.displayHbmPowerAod.dumpsysDisplayExcerpt.contains("mHbmData=null", ignoreCase = true)
@@ -743,8 +782,8 @@ class FodCausalAnalyzer {
             it.key.contains("udfps", true) && it.value.equals("false", ignoreCase = true)
         }
 
-        // 1. HBM / Display HAL bridge contract gap
-        if (brokenTargets.isNotEmpty() || hasNullHbmData || hbmFatalUiFailure || (trace.enrollmentAttempted && !hbmChanged)) {
+        // 1. HBM / Display HAL bridge contract gap (never trigger solely on mHbmData=null)
+        if (brokenTargets.isNotEmpty() || hbmFatalUiFailure || (trace.enrollmentAttempted && !liveCaptureUnavailable && !hbmChanged)) {
             val expectedNodes = (vendorSysfsRefs + liveKernelHbmNodes).distinct().take(6)
             val observedParts = buildList {
                 if (brokenTargets.isNotEmpty()) {
@@ -753,7 +792,7 @@ class FodCausalAnalyzer {
                 if (hasNullHbmData) add("DisplayDeviceConfig: mHbmData=null")
                 if (udfpsCustomFalse) add("persist.sys.udfps.custom=false")
                 if (hbmFatalUiFailure) add("UdfpsDisplayMode/SurfaceView: échec activation HBM (onDisabled is null / disconnect -19)")
-                if (trace.enrollmentAttempted && !hbmChanged) add("hbm_sysfs_timeline: 0 transition pendant l'appui")
+                if (trace.enrollmentAttempted && !liveCaptureUnavailable && !hbmChanged) add("hbm_sysfs_timeline: 0 transition pendant l'appui")
             }
             gaps.add(
                 VendorVsGsiContractGap(
@@ -778,17 +817,16 @@ class FodCausalAnalyzer {
             )
         }
 
-        // 2. UDFPS Callback / SystemUI Overlay contract gap
+        // 2. UDFPS Callback / SystemUI Overlay contract gap (only on real runtime failures or missing coordinates)
         val bqDisconnect = trace.logcatMatchedLines.any {
             it.contains("BufferQueueProducer", true) && (it.contains("not connected", true) || it.contains("error -19", true))
         }
-        val sysUiMissingKeys = analysis.udfpsAndSensor.systemUiUdfpsConfigs.isEmpty() ||
-            !analysis.udfpsAndSensor.frameworkResUdfpsConfigs.values.any { it.contains("config_udfps_hbm_type", true) }
-        if (hasCallbackNullError || bqDisconnect || (sysUiMissingKeys && analysis.udfpsAndSensor.udfpsSensorLocations.isNotEmpty())) {
+        val missingCoords = analysis.udfpsAndSensor.udfpsSensorLocations.none { it.xPx != null && it.yPx != null }
+        if (hasCallbackNullError || bqDisconnect || missingCoords) {
             val observedParts = buildList {
                 if (hasCallbackNullError) add("FingerprintCallback: sendUdfpsPointerDown/Up callback null | UdfpsDisplayMode: onDisabled is null")
                 if (bqDisconnect) add("BufferQueueProducer[UdfpsControllerOverlay]: disconnect: not connected / Error -19 (NO_INIT)")
-                if (analysis.udfpsAndSensor.systemUiUdfpsConfigs.isEmpty()) add("systemui_udfps_configs vide")
+                if (missingCoords) add("Coordonnées UDFPS (X,Y,R) non résolues dans dumpsys/overlays")
                 val fwKeys = analysis.udfpsAndSensor.frameworkResUdfpsConfigs.keys.joinToString(",")
                 if (fwKeys.isNotBlank()) add("framework_res détecté=[$fwKeys]")
             }
@@ -806,7 +844,7 @@ class FodCausalAnalyzer {
                     evidenceRefs = listOf(
                         "dynamic_enrollment_trace.binder_error_breakdown",
                         "dynamic_enrollment_trace.error_callbacks",
-                        "udfps_and_sensor.systemui_udfps_configs",
+                        "udfps_and_sensor.udfps_sensor_locations",
                     ),
                     gsiActionableFix = "Ajouter un RRO SystemUI/Framework dans /product ou /system_ext déclarant config_udfps_sensor_location/props, config_udfps_hbm_type, config_udfps_illumination_transition_ms, et aligner le pont UdfpsController GSI.",
                 )
@@ -814,12 +852,21 @@ class FodCausalAnalyzer {
         }
 
         // 3. Proprietary Extension / HWService / VINTF / Compat HAL gap
+        val hasAidlFp = analysis.halVintfBinder.aidlServices.any {
+            it.serviceName.contains("biometrics.fingerprint.IFingerprint", ignoreCase = true)
+        }
         val hwSvcDenials = analysis.selinuxPermissions.avcDenialsMatched.filter {
             it.contains("hwservice_manager", true) || it.contains("default_android_hwservice", true) || it.contains("IFingerprint", true)
         }
+        val activeHwSvcDenials = if (hasAidlFp) {
+            hwSvcDenials.filterNot { it.contains("com.fingerprints.extension", ignoreCase = true) }
+        } else hwSvcDenials
+
         val unregisteredVintfHals = analysis.halVintfBinder.hidlInterfaces.filter {
             it.status.contains("not_registered_vintf", true) || it.status == "N"
         }
+        val significantUnregisteredVintf = if (hasAidlFp) emptyList() else unregisteredVintfHals
+
         val conflictingCompatProps = analysis.systemProperties.fingerprintProps.entries
             .filter { (k, _) ->
                 val kl = k.lowercase()
@@ -828,12 +875,12 @@ class FodCausalAnalyzer {
             .map { "${it.key}=${it.value}" }
         val extIfaces = analysis.proprietaryExtensionAudit?.vendorExtensionInterfaces.orEmpty()
 
-        if (hwSvcDenials.isNotEmpty() || unregisteredVintfHals.isNotEmpty() || conflictingCompatProps.isNotEmpty() ||
+        if (activeHwSvcDenials.isNotEmpty() || significantUnregisteredVintf.isNotEmpty() || conflictingCompatProps.isNotEmpty() ||
             analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()
         ) {
             val expected = buildList {
-                if (unregisteredVintfHals.isNotEmpty()) {
-                    add("Manifest vendor déclare : ${unregisteredVintfHals.joinToString { it.interfaceName }}")
+                if (significantUnregisteredVintf.isNotEmpty()) {
+                    add("Manifest vendor déclare : ${significantUnregisteredVintf.joinToString { it.interfaceName }}")
                 }
                 if (extIfaces.isNotEmpty()) {
                     add("Extensions HAL détectées : ${extIfaces.take(4).joinToString()}")
@@ -841,8 +888,8 @@ class FodCausalAnalyzer {
             }.joinToString(" ; ").ifBlank { "Enregistrement HIDL/AIDL complet + accès aux hwservices d'extension optique vendor." }
 
             val observed = buildList {
-                if (hwSvcDenials.isNotEmpty()) add("SELinux hwservice_manager denied (${hwSvcDenials.size}x) : ${hwSvcDenials.first().take(180)}")
-                if (unregisteredVintfHals.isNotEmpty()) add("lshal indique not_registered_vintf (N) dans le manifest/matrix GSI")
+                if (activeHwSvcDenials.isNotEmpty()) add("SELinux hwservice_manager denied (${activeHwSvcDenials.size}x) : ${activeHwSvcDenials.first().take(180)}")
+                if (significantUnregisteredVintf.isNotEmpty()) add("lshal indique not_registered_vintf (N) dans le manifest/matrix GSI")
                 if (conflictingCompatProps.isNotEmpty()) add("Services compat OEM GSI parasites : ${conflictingCompatProps.joinToString()}")
                 if (analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) {
                     add("DT_NEEDED manquantes : ${analysis.nativeBinariesElf.missingDependenciesSummary.joinToString { it.missingLibrary }}")
@@ -853,7 +900,7 @@ class FodCausalAnalyzer {
                 VendorVsGsiContractGap(
                     id = "GAP_HAL_VINTF_EXTENSION",
                     domain = "HAL_VINTF_EXTENSION",
-                    severity = if (hwSvcDenials.isNotEmpty() || analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) "CRITICAL" else "HIGH",
+                    severity = if (activeHwSvcDenials.isNotEmpty() || analysis.nativeBinariesElf.missingDependenciesSummary.isNotEmpty()) "CRITICAL" else "HIGH",
                     vendorExpectation = expected,
                     gsiObservedState = observed,
                     blockingEffect = "Les extensions propriétaires biométriques (ex. IFingerprintOptical / IGoodixFingerprintDaemon) ne sont pas reconnues ou sont bloquées par hwservice_contexts/VINTF côté GSI.",
@@ -894,7 +941,7 @@ class FodCausalAnalyzer {
         }
 
         // 5. Enrollment completion gap (onAcquired without onEnrollResult)
-        if (trace.enrollmentAttempted && !hasRealEnrollProgress) {
+        if (trace.enrollmentAttempted && !liveCaptureUnavailable && !hasRealEnrollProgress) {
             val preStats = DynamicEnrollmentTracer.extractPrintsStats(trace.preEnrollFingerprintDumpsys) ?: "inconnu"
             val postStats = DynamicEnrollmentTracer.extractPrintsStats(trace.postEnrollFingerprintDumpsys) ?: "inconnu"
             gaps.add(
@@ -930,6 +977,7 @@ class FodCausalAnalyzer {
         hbmLogTriggered: Boolean,
         hasCallbackNullError: Boolean,
         teeUnlabeledPersist: Boolean,
+        liveCaptureUnavailable: Boolean,
         cilRules: List<SynthesizedCilRule>,
         crossRomDiff: CrossRomComparisonResult?,
         vendorVsGsiGaps: List<VendorVsGsiContractGap>,
@@ -941,9 +989,11 @@ class FodCausalAnalyzer {
             .orEmpty()
         if (brokenPropTargets.isNotEmpty()) {
             val bad = brokenPropTargets.first()
-            val candidateSysfs = analysis.displayHbmPowerAod.hbmAndFodSysfsNodes
-                .filter { it.readable && !it.path.endsWith("/fod_test") && (it.path.endsWith("/hbm") || it.path.endsWith("/fod_ui") || it.path.endsWith("/disp_param")) }
-                .map { it.path }
+            val candidateSysfs = DynamicEnrollmentTracer.prioritizeSysfsTargets(
+                analysis.displayHbmPowerAod.hbmAndFodSysfsNodes
+                    .filter { it.readable }
+                    .map { it.path }
+            ).take(4)
             hypotheses.add(
                 RankedHypothesis(
                     id = "HYP_WRONG_HBM_PROP_PATH",
@@ -1071,11 +1121,10 @@ class FodCausalAnalyzer {
             )
         }
 
-        if (analysis.dynamicEnrollmentTrace.enrollmentAttempted && !hbmChanged && !hbmLogTriggered) {
-            val hbmPaths = analysis.displayHbmPowerAod.hbmAndFodSysfsNodes
-                .filter { !it.path.endsWith("/fod_test") }
-                .map { it.path }
-                .take(3)
+        if (analysis.dynamicEnrollmentTrace.enrollmentAttempted && !liveCaptureUnavailable && !hbmChanged && !hbmLogTriggered) {
+            val hbmPaths = DynamicEnrollmentTracer.prioritizeSysfsTargets(
+                analysis.displayHbmPowerAod.hbmAndFodSysfsNodes.map { it.path }
+            ).take(3)
             hypotheses.add(
                 RankedHypothesis(
                     id = "HYP_HBM_BRIDGE_MISSING",

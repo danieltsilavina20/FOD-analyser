@@ -52,6 +52,7 @@ interface CommandRunner {
     suspend fun execRoot(command: String, timeoutMs: Long = 10_000L): CommandResult
     suspend fun execShell(command: String, timeoutMs: Long = 8_000L): CommandResult
     suspend fun readFileBytesRoot(path: String, maxBytes: Int = 3 * 1024 * 1024): ByteArray?
+    suspend fun readApkEntryBytesRoot(apkPath: String, entryName: String, maxBytes: Int = 2_000_000): ByteArray? = null
     suspend fun startLiveCapture(captureDir: File): LiveCaptureHandle?
     suspend fun exportJsonToSdcard(fileName: String, content: String): ExportFileResult
 }
@@ -129,47 +130,65 @@ class SuCommandRunner(
         }
 
     override suspend fun readFileBytesRoot(path: String, maxBytes: Int): ByteArray? =
-        withContext(Dispatchers.IO) {
-            val safePath = shellQuote(path)
-            var process: Process? = null
-            try {
-                process = ProcessBuilder("su", "-c", "head -c $maxBytes $safePath 2>/dev/null")
-                    .redirectErrorStream(false)
-                    .start()
-                val outStream = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                val input = process.inputStream
-                var total = 0
-                while (total < maxBytes) {
-                    val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
-                    if (read <= 0) break
-                    outStream.write(buf, 0, read)
-                    total += read
-                }
-                val finished = process.waitFor(5_000L, TimeUnit.MILLISECONDS)
-                if (!finished) {
-                    process.destroyForcibly()
-                    return@withContext null
-                }
-                if (total == 0) return@withContext null
-                outStream.toByteArray()
-            } catch (_: Throwable) {
-                null
-            } finally {
-                runCatching { process?.destroy() }
+        readStreamRoot("head -c $maxBytes ${shellQuote(path)} 2>/dev/null", maxBytes, 5_000L)
+
+    override suspend fun readApkEntryBytesRoot(
+        apkPath: String,
+        entryName: String,
+        maxBytes: Int,
+    ): ByteArray? = readStreamRoot(
+        "unzip -p ${shellQuote(apkPath)} ${shellQuote(entryName)} 2>/dev/null | head -c $maxBytes",
+        maxBytes,
+        6_000L,
+    )
+
+    private suspend fun readStreamRoot(
+        command: String,
+        maxBytes: Int,
+        timeoutMs: Long,
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        var process: Process? = null
+        try {
+            process = ProcessBuilder("su", "-c", command)
+                .redirectErrorStream(false)
+                .start()
+            val outStream = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            val input = process.inputStream
+            var total = 0
+            while (total < maxBytes) {
+                val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                if (read <= 0) break
+                outStream.write(buf, 0, read)
+                total += read
             }
+            val finished = process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return@withContext null
+            }
+            if (total == 0) return@withContext null
+            outStream.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { process?.destroy() }
         }
+    }
 
     override suspend fun startLiveCapture(captureDir: File): LiveCaptureHandle? =
         withContext(Dispatchers.IO) {
+            val errorFile = File(captureDir, "live_capture_error.txt")
             try {
                 captureDir.mkdirs()
+                errorFile.delete()
                 val logcatFile = File(captureDir, "live_logcat.txt")
                 val geteventFile = File(captureDir, "live_getevent.txt")
                 val sysfsFile = File(captureDir, "live_sysfs.txt")
                 val sfFile = File(captureDir, "live_sf_display.txt")
                 val targetsFile = File(captureDir, "live_sysfs_targets.txt")
                 val pidFile = File(captureDir, "live_pids.txt")
+                val pollerFile = File(captureDir, "live_poller.sh")
                 logcatFile.writeText("")
                 geteventFile.writeText("")
                 sysfsFile.writeText("")
@@ -183,43 +202,61 @@ class SuCommandRunner(
                 val sfPath = shellQuote(sfFile.absolutePath)
                 val targetsPath = shellQuote(targetsFile.absolutePath)
                 val pidPath = shellQuote(pidFile.absolutePath)
+                val pollerPath = shellQuote(pollerFile.absolutePath)
 
-                // Single root invocation launches background workers cleanly (no 220ms su-spawning toast/binder spam)
+                pollerFile.writeText(
+                    """
+                    #!/system/bin/sh
+                    trap 'exit 0' TERM INT HUP
+                    tick=0
+                    while true; do
+                      if [ -s $targetsPath ]; then
+                        ts_ms=${'$'}(date +%s%3N 2>/dev/null || echo 0)
+                        while IFS= read -r node || [ -n "${'$'}node" ]; do
+                          [ -z "${'$'}node" ] && continue
+                          if [ -r "${'$'}node" ]; then
+                            val=${'$'}(head -c 160 "${'$'}node" 2>/dev/null | tr '\n' ' ')
+                            echo "${'$'}{ts_ms}|${'$'}{node}=${'$'}{val}" >> $sysfsPath
+                          fi
+                        done < $targetsPath
+                      fi
+                      if [ "${'$'}tick" -eq 4 ] || { [ "${'$'}tick" -gt 0 ] && [ "${'$'}((tick % 6))" -eq 0 ]; }; then
+                        echo "===SF_SNAP_START:${'$'}tick===" >> $sfPath
+                        (dumpsys SurfaceFlinger --layers 2>/dev/null || dumpsys SurfaceFlinger 2>/dev/null) | grep -iE 'udfps|fod|hbm|lhbm|dim|alpha|brightness|display|layer|hwc|composition|dataspace|fingerprint' | head -n 120 >> $sfPath 2>/dev/null || true
+                        echo "===DISP_SNAP===" >> $sfPath
+                        dumpsys display 2>/dev/null | grep -iE 'hbm|hdr|brightness|color|state|udfps|fod|dim' | head -n 70 >> $sfPath 2>/dev/null || true
+                        echo "===SF_SNAP_END===" >> $sfPath
+                      fi
+                      tick=${'$'}((tick + 1))
+                      sleep 0.25
+                    done
+                    """.trimIndent() + "\n"
+                )
+
+                // Single root invocation launches detached background workers (no inherited pipe FDs)
                 val startCmd = """
                     rm -f $pidPath
-                    (logcat -v epoch -b main,system,events,kernel,crash -T 1 > $logcatPath 2>&1) &
+                    if logcat -b kernel -t 1 >/dev/null 2>&1; then
+                      LOG_BUFS="main,system,events,kernel,crash"
+                    else
+                      LOG_BUFS="main,system,events,crash"
+                    fi
+                    (trap '' HUP; exec </dev/null; exec logcat -v epoch -b "${'$'}LOG_BUFS" -T 1 > $logcatPath 2>&1) &
                     echo $! >> $pidPath
-                    (getevent -lt > $geteventPath 2>&1) &
+                    (trap '' HUP; exec </dev/null; exec getevent -lt > $geteventPath 2>&1) &
                     echo $! >> $pidPath
-                    (
-                      tick=0
-                      while true; do
-                        if [ -s $targetsPath ]; then
-                          ts_ms=$(date +%s%3N 2>/dev/null || echo 0)
-                          while IFS= read -r node || [ -n "${'$'}node" ]; do
-                            [ -z "${'$'}node" ] && continue
-                            if [ -r "${'$'}node" ]; then
-                              val=$(head -c 160 "${'$'}node" 2>/dev/null | tr '\n' ' ')
-                              echo "${'$'}ts_ms|${'$'}node=${'$'}val" >> $sysfsPath
-                            fi
-                          done < $targetsPath
-                        fi
-                        if [ "${'$'}tick" -eq 8 ] || [ "${'$'}((tick % 12))" -eq 0 ]; then
-                          echo "===SF_SNAP_START:${'$'}tick===" >> $sfPath
-                          dumpsys SurfaceFlinger 2>/dev/null | grep -iE 'udfps|fod|hbm|lhbm|dim|alpha|brightness|display|layer' | head -n 90 >> $sfPath 2>/dev/null || true
-                          echo "===DISP_SNAP===" >> $sfPath
-                          dumpsys display 2>/dev/null | grep -iE 'hbm|hdr|brightness|color|state|udfps|fod' | head -n 60 >> $sfPath 2>/dev/null || true
-                          echo "===SF_SNAP_END===" >> $sfPath
-                        fi
-                        tick=$((tick + 1))
-                        sleep 0.25
-                      done
-                    ) &
+                    (trap '' HUP; exec </dev/null; exec sh $pollerPath >/dev/null 2>&1) &
                     echo $! >> $pidPath
+                    echo "STARTED"
                 """.trimIndent()
 
-                val startRes = execRaw("su", listOf("-c", startCmd), timeoutMs = 4_000L)
-                if (!startRes.isSuccess) {
+                val startRes = execRaw("su", listOf("-c", startCmd), timeoutMs = 5_000L)
+                if (!startRes.isSuccess && !startRes.stdout.contains("STARTED")) {
+                    runCatching {
+                        errorFile.writeText(
+                            "exit=${startRes.exitCode}, timedOut=${startRes.timedOut}, stderr=${startRes.stderr.take(300)}"
+                        )
+                    }
                     return@withContext null
                 }
                 val startMs = System.currentTimeMillis()
@@ -230,10 +267,12 @@ class SuCommandRunner(
                             val stopCmd = """
                                 if [ -f $pidPath ]; then
                                   for p in $(cat $pidPath); do
+                                    pkill -TERM -P "${'$'}p" 2>/dev/null || true
                                     kill -TERM "${'$'}p" 2>/dev/null || true
                                   done
                                   sleep 0.25
                                   for p in $(cat $pidPath); do
+                                    pkill -KILL -P "${'$'}p" 2>/dev/null || true
                                     kill -KILL "${'$'}p" 2>/dev/null || true
                                   done
                                 fi
@@ -266,14 +305,15 @@ class SuCommandRunner(
                                 logcatRaw = logText,
                                 geteventRaw = eventText,
                                 dmesgPostRaw = dmesgPost,
-                                captureDurationMs = (endMs - startMs).coerceAtLeast(0L),
+                                captureDurationMs = (endMs - startMs).coerceAtLeast(1L),
                                 sysfsTimelineRaw = sysfsText,
                                 surfaceFlingerSnapshotsRaw = sfText,
                                 pidProcessMapRaw = psSnapshot,
                             )
                         }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                runCatching { errorFile.writeText(t.message ?: t.javaClass.simpleName) }
                 null
             }
         }

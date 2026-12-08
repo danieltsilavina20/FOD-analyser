@@ -86,22 +86,48 @@ class DeepFodExtensionCollector {
         }
 
         // 2. Inspect active RRO overlay APKs + SystemUI/Settings APK resources.arsc keys in pure Kotlin
+        val noisyOverlayTokens = listOf(
+            "documentsui", "networkstack", "launcher", "theme_picker", "clock",
+            "wallpaper", "navbar", "telephony", "wifi", "tethering", "webview",
+            "pixel_sounds", "photopicker", "cellbroadcast", "permissioncontroller",
+            "safetycenter", "captiveportal", "fodanalyzer", "managedprovisioning",
+            "companions", "carrierconfig", "ims", "messaging",
+        )
         val activeOverlayNames = overlayLines
             .filter { it.startsWith("[x]") }
             .map { it.removePrefix("[x]").trim() }
-            .filter {
-                val l = it.lowercase()
-                l.contains("systemui") || l.contains("udfps") || l.contains("fod") || l.contains("aod") || l.contains("treble") || l.contains("xiaomi") || l.contains("android")
+            .filter { ov ->
+                val l = ov.lowercase()
+                !noisyOverlayTokens.any { l.contains(it) } &&
+                    (l.contains("systemui") || l.contains("settings") || l.contains("udfps") ||
+                        l.contains("fod") || l.contains("aod") || l.contains("treble") ||
+                        l.contains("xiaomi") || l.contains("tucana") || l.contains("rro_vendor") ||
+                        l.contains("rro_product") || l.contains("gsi.overlay") || l == "android" ||
+                        l.startsWith("android."))
             }
-            .take(10)
+            .sortedBy { ov ->
+                val l = ov.lowercase()
+                when {
+                    l.contains("fod") || l.contains("udfps") || l.contains("tucana") -> 0
+                    l.contains("rro_vendor") || l.contains("gsi.overlay") -> 1
+                    l.contains("systemui") || l.contains("rro_product") -> 2
+                    l.contains("settings") || l.contains("xiaomi") || l.contains("treble") -> 3
+                    else -> 4
+                }
+            }
+            .distinct()
+            .take(22)
 
         val candidateApks = linkedMapOf<String, String>()
         packages.filter { pkg ->
-            pkg.packageName == "com.android.systemui" ||
-                pkg.packageName == "com.android.settings" ||
-                pkg.packageName.contains("xiaomi", true) ||
-                pkg.packageName.contains("fod", true) ||
-                pkg.packageName.contains("udfps", true)
+            val pl = pkg.packageName.lowercase()
+            !pl.contains("fodanalyzer") && (
+                pl == "com.android.systemui" ||
+                    pl == "com.android.settings" ||
+                    pl.contains("xiaomi") ||
+                    pl.contains("fod") ||
+                    pl.contains("udfps")
+                )
         }.forEach { pkg ->
             if (!pkg.apkPath.isNullOrBlank()) {
                 candidateApks[pkg.packageName] = pkg.apkPath
@@ -115,7 +141,7 @@ class DeepFodExtensionCollector {
                     val q = SuCommandRunner.shellQuote(cleanOv)
                     "p=$(pm path $q 2>/dev/null | head -n 1 | sed 's/^package://'); echo \"OV_PATH|$cleanOv|${'$'}p\""
                 },
-                6_000L,
+                8_000L,
             )
             for (line in pmOverlayPaths.stdout.lines()) {
                 if (!line.startsWith("OV_PATH|")) continue
@@ -126,8 +152,23 @@ class DeepFodExtensionCollector {
             }
         }
 
+        val overlayDirProbe = runner.execRoot(
+            "find /vendor/overlay /system_ext/overlay /system/system_ext/overlay /product/overlay -maxdepth 3 -type f -name '*.apk' 2>/dev/null | " +
+                "grep -iE 'systemui|settings|tucana|fod|udfps|gsi' | head -n 15 || true",
+            5_000L,
+        )
+        for (apkLine in overlayDirProbe.stdout.lines()) {
+            val path = apkLine.trim()
+            if (path.isBlank() || path.contains("fodanalyzer", ignoreCase = true)) continue
+            if (candidateApks.values.none { it == path }) {
+                val label = "overlay:${path.substringAfterLast('/').removeSuffix(".apk")}"
+                candidateApks[label] = path
+            }
+        }
+
         val inspectedOverlays = mutableListOf<OverlayApkInspection>()
-        for ((pkg, apkPath) in candidateApks.entries.take(10)) {
+        for ((pkg, apkPath) in candidateApks.entries.take(20)) {
+            if (pkg.contains("fodanalyzer", ignoreCase = true)) continue
             val keys = inspectApkArscKeys(apkPath, runner)
             if (keys.isNotEmpty()) {
                 inspectedOverlays.add(
@@ -153,7 +194,9 @@ class DeepFodExtensionCollector {
 
         val settingsSysUiClues = buildList {
             for (pkg in packages) {
-                if (pkg.packageName.contains("xiaomi", true) || pkg.packageName.contains("parts", true) || pkg.packageName.contains("fod", true)) {
+                if (!pkg.packageName.contains("fodanalyzer", true) &&
+                    (pkg.packageName.contains("xiaomi", true) || pkg.packageName.contains("parts", true) || pkg.packageName.contains("fod", true))
+                ) {
                     add("package:${pkg.packageName}=${pkg.apkPath}")
                 }
             }
@@ -355,7 +398,12 @@ class DeepFodExtensionCollector {
                 if (direct.isNotEmpty()) return direct
             }
             if (runner == null) return emptyList()
-            val apkBytes = runner.readFileBytesRoot(apkPath, maxBytes = 4 * 1024 * 1024) ?: return emptyList()
+            val directArsc = runner.readApkEntryBytesRoot(apkPath, "resources.arsc", maxBytes = 2_000_000)
+            if (directArsc != null && directArsc.isNotEmpty()) {
+                val keys = extractFodKeysFromBuffer(directArsc)
+                if (keys.isNotEmpty()) return keys
+            }
+            val apkBytes = runner.readFileBytesRoot(apkPath, maxBytes = 6 * 1024 * 1024) ?: return emptyList()
             return runCatching {
                 java.util.zip.ZipInputStream(java.io.ByteArrayInputStream(apkBytes)).use { zis ->
                     var entry = zis.nextEntry

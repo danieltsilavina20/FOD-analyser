@@ -380,6 +380,123 @@ class FodDiagnosticEngineTest {
         assertTrue(report.crossRomDiff == null)
     }
 
+    @Test
+    fun `dynamic tracer parses Android 16_17 JSON prints stats and real enrollment progress`() {
+        val pre = """{"service":"FingerprintProvider\/default","prints":[{"id":0,"count":2}]}"""
+        val post = """{"service":"FingerprintProvider\/default","prints":[{"id":0,"count":3}]}"""
+        assertEquals("""{"id":0,"count":2}""", DynamicEnrollmentTracer.extractPrintsStats(pre))
+        assertTrue(
+            DynamicEnrollmentTracer.hasRealEnrollProgress(
+                logcatLines = emptyList(),
+                enrollCallbacks = emptyList(),
+                preDumpsys = pre,
+                postDumpsys = post,
+            )
+        )
+        assertFalse(
+            DynamicEnrollmentTracer.hasRealEnrollProgress(
+                logcatLines = emptyList(),
+                enrollCallbacks = emptyList(),
+                preDumpsys = pre,
+                postDumpsys = pre,
+            )
+        )
+    }
+
+    @Test
+    fun `prioritizeSysfsTargets filters of_node and fod_test and ranks panel HBM nodes first`() {
+        val rawNodes = listOf(
+            "/sys/class/regulator/regulator.5/of_node/fod_ui",
+            "/sys/devices/virtual/touch/tp_dev/fod_test",
+            "/sys/class/regulator/regulator.5/hbm",
+            "/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui",
+            "/sys/devices/platform/soc/soc:qcom,dsi-display/hbm",
+        )
+        val ranked = DynamicEnrollmentTracer.prioritizeSysfsTargets(rawNodes)
+        assertFalse(ranked.any { it.contains("/of_node/") || it.endsWith("/fod_test") })
+        assertTrue(ranked.indexOf("/sys/devices/platform/soc/soc:qcom,dsi-display/hbm") < ranked.indexOf("/sys/class/regulator/regulator.5/hbm"))
+        assertTrue(ranked.indexOf("/sys/devices/platform/soc/soc:qcom,dsi-display/fod_ui") < ranked.indexOf("/sys/class/regulator/regulator.5/hbm"))
+    }
+
+    @Test
+    fun `causal analyzer avoids false CRITICAL blockers on healthy Custom ROM with mHbmData null and AIDL HAL`() {
+        val healthyCustom = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = listOf(
+                TouchEventSample("10.100", "/dev/input/event2", "EV_KEY", "BTN_TOUCH", "DOWN", "BTN_TOUCH DOWN")
+            ),
+            hbmChanged = true,
+            enrollCallbacks = listOf("onEnrollResult remaining=0"),
+        ).let { base ->
+            base.copy(
+                halVintfBinder = base.halVintfBinder.copy(
+                    hidlInterfaces = listOf(
+                        HalInterfaceEntry(
+                            "vendor.goodix.hardware.biometrics.fingerprint@2.1::IGoodixFingerprintDaemon/default",
+                            "DM,FC",
+                            "not_registered_vintf (N)",
+                            "2075",
+                            "DM,FC N vendor.goodix...",
+                        )
+                    ),
+                    aidlServices = listOf(
+                        AidlServiceEntry("android.hardware.biometrics.fingerprint.IFingerprint/default", "1 android.hardware.biometrics.fingerprint.IFingerprint/default")
+                    ),
+                ),
+                udfpsAndSensor = base.udfpsAndSensor.copy(
+                    systemUiUdfpsConfigs = emptyMap(),
+                    frameworkResUdfpsConfigs = emptyMap(),
+                ),
+                selinuxPermissions = base.selinuxPermissions.copy(
+                    avcDenialsMatched = listOf(
+                        "type=1400 audit(0.0:2): avc: denied { find } for pid=2075 interface=com.fingerprints.extension::IFingerprintOptical scontext=u:r:hal_fingerprint_default:s0 tcontext=u:object_r:default_android_hwservice:s0 tclass=hwservice_manager permissive=0"
+                    )
+                ),
+                displayHbmPowerAod = base.displayHbmPowerAod.copy(
+                    dumpsysDisplayExcerpt = "DisplayDeviceConfig{ mHbmData=null }"
+                ),
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(healthyCustom)
+        val gapIds = report.vendorVsGsiContractGaps.map { it.id }
+        assertFalse(report.firstBreakpoint.breakpointDetected)
+        assertFalse(gapIds.contains("GAP_HBM_DISPLAY_BRIDGE"))
+        assertFalse(gapIds.contains("GAP_UDFPS_CALLBACK_OVERLAY"))
+        assertFalse(gapIds.contains("GAP_HAL_VINTF_EXTENSION"))
+        assertEquals("FOD_CHAIN_OPERATIONAL", report.executiveSummary.overallStatus)
+    }
+
+    @Test
+    fun `causal analyzer marks dynamic stages INACCESSIBLE when live capture failed to start`() {
+        val noLiveTraceRom = baseAnalysis(
+            missingLibs = emptyList(),
+            touchEvents = emptyList(),
+            hbmChanged = false,
+            enrollCallbacks = emptyList(),
+        ).let { base ->
+            base.copy(
+                dynamicEnrollmentTrace = base.dynamicEnrollmentTrace.copy(
+                    captureDurationMs = 0L,
+                    hbmSysfsTimeline = emptyList(),
+                    logcatMatchedLines = emptyList(),
+                    challengeEvents = emptyList(),
+                    preEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":2}]}""",
+                    postEnrollFingerprintDumpsys = """{"prints":[{"id":0,"count":3}]}""",
+                    eventLogsMatched = listOf("live_capture_start_error: exit=-1, timedOut=true"),
+                )
+            )
+        }
+
+        val report = FodCausalAnalyzer().analyze(noLiveTraceRom)
+        assertFalse(report.firstBreakpoint.breakpointDetected)
+        assertEquals("INACCESSIBLE", report.causalPipelineStages.first { it.stageId == "STAGE_4_TOUCH_AND_GEOMETRY" }.status)
+        assertEquals("INACCESSIBLE", report.causalPipelineStages.first { it.stageId == "STAGE_5_ILLUMINATION_HBM_DISPLAY" }.status)
+        assertEquals("INACCESSIBLE", report.causalPipelineStages.first { it.stageId == "STAGE_6_TEE_CHALLENGE_AND_HAL_ENROLL" }.status)
+        assertEquals("PASS", report.causalPipelineStages.first { it.stageId == "STAGE_7_SENSOR_ACQUIRE_AND_CALLBACK" }.status)
+        assertEquals("ENROLLED_WITHOUT_LIVE_TRACE", report.executiveSummary.overallStatus)
+    }
+
     private fun baseAnalysis(
         missingLibs: List<MissingElfDependency>,
         touchEvents: List<TouchEventSample>,
