@@ -536,6 +536,10 @@ class FodDiagnosticEngineTest {
                     challengeEvents = emptyList(),
                     logcatMatchedLines = listOf(
                         "1796703835.776  3057  4268 I libbinder.IPCThreadState: oneway function results for code 1 on binder at 0xb400007d1805c020 will be dropped but finished with status UNKNOWN_TRANSACTION and reply parcel size 80",
+                        "1796709289.713  3057  6532 I NullBinder: NullBinder for com.google.android.gms.lockbox.service.START triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 10253, calling pid: 5251",
+                        "1796709289.714  5251  5324 E JavaBinder: !!! FAILED BINDER TRANSACTION !!!  (parcel size = 408)",
+                        "1796709289.715  5251  5324 W GmsClient: android.os.DeadObjectException: Transaction failed on small parcel; remote process probably died, but this could also be caused by running out of binder buffer space",
+                        "1796709294.764  1627 11976 W ActivityManager: pid 5251 com.google.android.gms sent binder code 46 with flags 0 and got error -2147483646",
                         "1796703840.336  1627  2291 D BiometricScheduler: [Started] {[33] com.android.server.biometrics.sensors.fingerprint.aidl.FingerprintEnrollClient, proto=2, owner=com.android.settings}",
                         "1796703840.338  1480  1480 D FingerprintHal: fingerprint_enroll",
                         "1796703840.344  1480  1480 D [GF_HAL][HalContext]: [invokeCommand] err = 0, errno = GF_SUCCESS",
@@ -548,6 +552,10 @@ class FodDiagnosticEngineTest {
                         "1796703841.337  1480  1663 D android.hardware.biometrics.fingerprint-service.xiaomi: onEnrollResult(fid=-414513504, gid=0, rem=14)",
                     ),
                     errorCallbacks = listOf(
+                        "1796709289.713  3057  6532 I NullBinder: NullBinder for com.google.android.gms.lockbox.service.START triggering remote TransactionTooLargeException due to Service without Chimera impl, calling uid: 10253, calling pid: 5251",
+                        "1796709289.714  5251  5324 E JavaBinder: !!! FAILED BINDER TRANSACTION !!!  (parcel size = 408)",
+                        "1796709289.715  5251  5324 W GmsClient: android.os.DeadObjectException: Transaction failed on small parcel; remote process probably died, but this could also be caused by running out of binder buffer space",
+                        "1796709294.764  1627 11976 W ActivityManager: pid 5251 com.google.android.gms sent binder code 46 with flags 0 and got error -2147483646",
                         "1796704818.829  1480  1663 E [GF_HAL][CaEntry]: [sendCommand] QSEE TEE execute command failed.",
                         "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
                         "1796703841.237  2381  2381 E BufferQueueProducer: [SurfaceView[UdfpsControllerOverlay]]: disconnect: not connected (req=2)",
@@ -556,10 +564,14 @@ class FodDiagnosticEngineTest {
                     ),
                     binderErrorBreakdown = listOf(
                         "1796703835.776  3057  4268 I libbinder.IPCThreadState: oneway function results for code 1 on binder at 0xb400007d1805c020 will be dropped but finished with status UNKNOWN_TRANSACTION and reply parcel size 80",
+                        "1796709289.715  5251  5324 W GmsClient: android.os.DeadObjectException: Transaction failed on small parcel; remote process probably died, but this could also be caused by running out of binder buffer space",
+                        "1796709294.764  1627 11976 W ActivityManager: pid 5251 com.google.android.gms sent binder code 46 with flags 0 and got error -2147483646",
                         "1796703840.949 29485 29485 E FingerprintCallback: sendUdfpsPointerDown, callback null",
                     ),
                     resolvedPids = mapOf(
+                        "1627" to "system_server",
                         "3057" to "com.google.android.gms.persistent",
+                        "5251" to "com.google.android.gms",
                         "29485" to "com.android.settings",
                         "2381" to "com.android.systemui",
                         "1480" to "android.hardware.biometrics.fingerprint-service.xiaomi",
@@ -579,6 +591,59 @@ class FodDiagnosticEngineTest {
         assertTrue(report.hypothesesRanked.none { it.id == "HYP_UDFPS_CALLBACK_NULL" || it.id == "HYP_SELINUX_GSI_POLICY" })
         assertTrue(report.gsiMinimalPatchRecommendations.none { it.id == "PATCH_GSI_SEPOLICY_SYSTEM_EXT" })
         assertEquals("540|1810|95", report.verifiedFacts.first { it.id == "FACT_UDFPS_CONFIG" }.observedValue)
+    }
+
+    @Test
+    fun `dynamic tracer binder filter excludes GMS Lockbox and JavaBinder noise while keeping real FOD binder failures`() {
+        val pids = mapOf(
+            "1627" to "system_server",
+            "3057" to "com.google.android.gms.persistent",
+            "5251" to "com.google.android.gms",
+            "2381" to "com.android.systemui",
+            "18652" to "com.android.settings",
+        )
+        assertFalse(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709289.713  3057  6532 I NullBinder: NullBinder for com.google.android.gms.lockbox.service.START triggering remote TransactionTooLargeException",
+                pids,
+            )
+        )
+        assertFalse(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709289.714  5251  5324 E JavaBinder: !!! FAILED BINDER TRANSACTION !!!  (parcel size = 408)",
+                pids,
+            )
+        )
+        assertFalse(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709289.715  5251  5324 W GmsClient: android.os.DeadObjectException: Transaction failed on small parcel",
+                pids,
+            )
+        )
+        assertFalse(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709294.764  1627 11976 W ActivityManager: pid 5251 com.google.android.gms sent binder code 46 with flags 0 and got error -2147483646",
+                pids,
+            )
+        )
+        assertTrue(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709290.003 18652 18652 E FingerprintCallback: sendUdfpsPointerDown, callback null",
+                pids,
+            )
+        )
+        assertTrue(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709290.100  1627  2291 W FingerprintService: android.os.DeadObjectException",
+                pids,
+            )
+        )
+        assertTrue(
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(
+                "1796709290.200  2381  2381 E JavaBinder: !!! FAILED BINDER TRANSACTION !!!",
+                pids,
+            )
+        )
     }
 
     @Test

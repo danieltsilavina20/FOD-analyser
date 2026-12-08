@@ -290,10 +290,13 @@ class FodCausalAnalyzer {
                     ll.contains("fod_ui") || ll.contains("enablehbm"))
         } || trace.dmesgDeltaMatchedLines.any { it.contains("hbm", true) || it.contains("fod_ui", true) }
 
+        val filteredErrorCallbacks = trace.errorCallbacks.filter {
+            DynamicEnrollmentTracer.isFodRelevantBinderLine(it, trace.resolvedPids)
+        }
         val filteredBinderErrors = trace.binderErrorBreakdown.filter {
             DynamicEnrollmentTracer.isFodRelevantBinderLine(it, trace.resolvedPids)
         }
-        val rawHasUiCallbackNull = trace.errorCallbacks.any {
+        val rawHasUiCallbackNull = filteredErrorCallbacks.any {
             it.contains("callback null", true) || it.contains("ondisabled is null", true)
         } || filteredBinderErrors.any {
             it.contains("callback null", true) || it.contains("ondisabled is null", true)
@@ -304,7 +307,7 @@ class FodCausalAnalyzer {
                 it.contains("GF_ERROR_PARTIAL", true) ||
                 it.contains("GF_ERROR_TOO_SMALL", true)
         }
-        val fatalHalTeeErrorLine = trace.errorCallbacks.firstOrNull { line ->
+        val fatalHalTeeErrorLine = filteredErrorCallbacks.firstOrNull { line ->
             val ll = line.lowercase()
             val isUiDisconnect = ll.contains("surface failed to disconnect") ||
                 ll.contains("bufferqueueproducer") ||
@@ -355,7 +358,7 @@ class FodCausalAnalyzer {
         val hasEnrollSuccess = trace.logcatMatchedLines.any {
             it.contains("remaining=0", true) || (it.contains("EnrollResult", true) && it.contains("remaining: 0", true))
         }
-        val hasBlockingError = hasFatalHalTeeBinderError || hasCallbackNullError || (!halSelfManagedHbmAndProgress && trace.errorCallbacks.any {
+        val hasBlockingError = hasFatalHalTeeBinderError || hasCallbackNullError || (!halSelfManagedHbmAndProgress && filteredErrorCallbacks.any {
             val ll = it.lowercase()
             ll.contains("error -19") || ll.contains("not connected")
         })
@@ -474,7 +477,7 @@ class FodCausalAnalyzer {
                 observation = when {
                     !trace.enrollmentAttempted -> "Enrôlement réel non exécuté."
                     liveCaptureUnavailable -> "Trace logcat/Binder live indisponible (durée=0ms)."
-                    hasBlockingError -> "Rupture Binder/Callback/TEE durant l'enrôlement : ${fatalHalTeeErrorLine ?: filteredBinderErrors.firstOrNull() ?: trace.errorCallbacks.firstOrNull()}"
+                    hasBlockingError -> "Rupture Binder/Callback/TEE durant l'enrôlement : ${fatalHalTeeErrorLine ?: filteredBinderErrors.firstOrNull() ?: filteredErrorCallbacks.firstOrNull()}"
                     hasChallenge -> "Initialisation TEE / HAL enroll observée (${trace.challengeEvents.size} événements) sans erreur Binder bloquante."
                     else -> "Aucun challenge TEE ni callback HAL enroll observé dans la trace."
                 },

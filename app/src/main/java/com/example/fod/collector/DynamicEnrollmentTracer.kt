@@ -93,7 +93,8 @@ class DynamicEnrollmentTracer(
 
         val errorCallbacks = logcatLines.filter { l ->
             val ll = l.lowercase()
-            !isSelfNoise(ll) && (
+            !isSelfNoise(ll) &&
+                isFodRelevantBinderLine(l, pidMap) && (
                 ll.contains("onerror") || ll.contains("callback null") || ll.contains("ondisabled is null") ||
                     ll.contains("failed") || ll.contains("exception") || ll.contains("denied") ||
                     ll.contains("timeout") || ll.contains("unable to") || ll.contains("error -") ||
@@ -181,8 +182,8 @@ class DynamicEnrollmentTracer(
         }
 
         private val FOD_BINDER_KEYWORDS = listOf(
-            "fingerprint", "biometric", "udfps", "fod", "goodix", "qsee", "tee",
-            "surfaceflinger", "bufferqueueproducer", "hwservice", "deadobject", "gf_hal",
+            "fingerprint", "biometric", "udfps", "fod", "goodix", "qsee", "trusty",
+            "surfaceflinger", "bufferqueueproducer", "hwservice", "gf_hal",
         )
 
         private val FOD_RELEVANT_PROCESS_KEYWORDS = listOf(
@@ -191,20 +192,36 @@ class DynamicEnrollmentTracer(
             "fpc", "silead", "egis",
         )
 
+        private val NON_FOD_NOISE_LINE_MARKERS = listOf(
+            "com.google.android.gms", "gmsclient", "nullbinder", "lockbox.service",
+            "com.android.vending", "com.facebook.", "com.whatsapp", "org.telegram",
+            "nekogram", "com.android.chrome",
+        )
+
+        private val NON_FOD_PROCESS_KEYWORDS = listOf(
+            "gms", "vending", "facebook", "telegram", "nekogram",
+            "chrome", "whatsapp", "launcher", "googlequicksearchbox", "keep",
+        )
+
         fun isFodRelevantBinderLine(line: String, pidProcessMap: Map<String, String>): Boolean {
             val ll = line.lowercase()
+            if (isSelfNoise(ll)) return false
             if (FOD_BINDER_KEYWORDS.any { ll.contains(it) }) return true
+            if (NON_FOD_NOISE_LINE_MARKERS.any { ll.contains(it) }) return false
+
             val pid = LOGCAT_PID_REGEX.find(line)?.groupValues?.get(1)
             val procName = pid?.let { pidProcessMap[it] }?.lowercase()
             if (ll.contains("ipcthreadstate") && ll.contains("oneway function results")) {
                 return procName != null && FOD_RELEVANT_PROCESS_KEYWORDS.any { procName.contains(it) }
             }
+            if (ll.contains("activitymanager") && ll.contains("sent binder code")) {
+                return false
+            }
             if (procName != null && FOD_RELEVANT_PROCESS_KEYWORDS.none { procName.contains(it) }) {
-                if (procName.contains("gms") || procName.contains("vending") ||
-                    procName.contains("facebook") || procName.contains("telegram") ||
-                    procName.contains("nekogram") || procName.contains("chrome") ||
-                    procName.contains("whatsapp") || procName.contains("launcher")
-                ) {
+                val isGenericBinderNoise = ll.contains("binder") ||
+                    ll.contains("deadobject") ||
+                    ll.contains("transactiontoolarge")
+                if (isGenericBinderNoise || NON_FOD_PROCESS_KEYWORDS.any { procName.contains(it) }) {
                     return false
                 }
             }
